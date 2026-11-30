@@ -1,0 +1,14 @@
+config.yaml
+config/*.yaml
+!config/config.example.yaml
+AGENTS.local.md
+data/
+bin/
+tmp/
+__pycache__/
+*.py[cod]
+*.db
+*.log
+.pytest_cache/
+.ruff_cache/
+.venv/

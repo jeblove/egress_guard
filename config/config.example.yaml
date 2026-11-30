@@ -1,0 +1,76 @@
+# Egress Guard configuration template
+sync_mode: substore_only # substore_only | substore_and_openclash
+
+substore:
+  base_url: http://127.0.0.1:9209
+  backend_path: /<SUB_STORE_BACKEND_PATH>
+  collection: my-collection
+  operator_id: egress-guard-filter
+  operator_name: egress-guard
+  timeout_seconds: 15
+
+mihomo:
+  binary: bin/mihomo
+  work_dir: data/mihomo
+  mixed_port: 17890
+  controller_port: 19090
+  startup_timeout_seconds: 15
+
+probe:
+  include_pattern: "(?i)(AI专用|AI风控排除)"
+  timeout_seconds: 10
+  confirm_blocked_count: 2
+  recovery_ok_count: 2
+  recovery_interval_hours: 6
+  blocked_regions:
+    - CN
+    - HK
+    - MO
+    - RU
+    - BY
+    - CU
+    - IR
+    - KP
+    - SY
+  # Optional node_key prefixes or regex to skip probing if desired
+  concurrency: 1
+
+circuit_breaker:
+  min_healthy_nodes: 2
+
+gotify:
+  enabled: true
+  url: https://gotify.example.com
+  token: <GOTIFY_APP_TOKEN>
+  timeout_seconds: 10
+
+openclash:
+  rollback_delay_seconds: 120
+  hosts:
+    - name: router-a
+      ssh_host: root@192.168.1.1
+      ssh_options:
+        - -o
+        - ConnectTimeout=5
+      config_path: /etc/openclash/config/custom.yaml
+      provider_path: /etc/openclash/proxy_providers/substore.yaml
+      clash_bin: /etc/openclash/clash
+      clash_dir: /etc/openclash
+    - name: router-b
+      jump_host: root@jump-host
+      jump_options:
+        - -p
+        - "22"
+        - -o
+        - ConnectTimeout=10
+      ssh_host: root@192.168.2.1
+      ssh_options:
+        - -o
+        - ConnectTimeout=5
+      config_path: /etc/openclash/config/custom.yaml
+      provider_path: /etc/openclash/proxy_providers/substore.yaml
+      clash_bin: /etc/openclash/clash
+      clash_dir: /etc/openclash
+
+database:
+  path: data/state.db

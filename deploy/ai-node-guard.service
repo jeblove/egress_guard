@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Node Guard - Google geo-block probe and Sub-Store sync
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=dev
+Group=dev
+WorkingDirectory=/opt/prod/ai-node-guard
+ExecStart=/usr/bin/python3 /opt/prod/ai-node-guard/src/egress_guard/guard.py --config /opt/prod/ai-node-guard/config.yaml
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
