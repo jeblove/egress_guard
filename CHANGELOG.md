@@ -13,6 +13,7 @@
 
 - 保留 Python 版本至 `legacy/python` 分支，主干使用 Go 重写（零 CGO，内置 `modernc.org/sqlite` 与 `//go:embed` 脚本模板），支持 `linux/amd64` 与 `linux/arm64` 静态交叉编译。
 - 为 `MihomoSidecar` 增加多 `worker-i` 选择器组与独立 `mixed` listener 槽位，支持通过 `probe.concurrency`（默认 `8`）并发探测，97 个节点一轮耗时由约 9 分钟缩短至约 73 秒。
+- 支持 `source` 通用文件/URL 输入、`sync_mode: proxy_provider` 直接导出及 `probe.max_latency_ms` 延迟异常治理。
 - 更新 `Makefile`、`deploy/deploy.sh` 与 `deploy/ai-node-guard.service`，完成 prod 切换验证。
 
 ## [0.1.0] — 2026-11-29

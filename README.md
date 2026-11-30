@@ -1,6 +1,8 @@
-# egress-guard
+# Egress Guard
 
-面向 Mihomo / OpenClash 与 Sub-Store 生态的旁路出口守卫工具：定期通过独立 sidecar 对指定分组节点执行多维地区与服务可用性探测，按节点真实 `(server, port)` 与出口 IP 状态机自动隔离异常出口，并在动态换 IP 或恢复后自动放回。
+面向 Mihomo / OpenClash 与 Sub-Store 生态的旁路出口守卫工具：定期通过独立 `mihomo` sidecar 对指定分组节点执行并发多维地区风控与延迟探测，按节点真实 `(server, port)` 与出口 IP 状态机自动隔离异常出口，并在动态换 IP 或恢复后自动放回。
+
+Egress Guard is a concurrent sidecar prober for Mihomo / OpenClash and Sub-Store. It probes candidate proxies through isolated listener slots for geo-restrictions and high latency, excludes affected nodes via Sub-Store or `proxy-provider` YAML exports, and automatically restores them when exit IPs rotate or recover.
 
 ## 核心特性
 
