@@ -1,0 +1,193 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestGuardModeDefaultsAndOverrides(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Backward-compatible minimal config (omitted guard_mode -> exclude_only)
+	legacyPath := filepath.Join(tmp, "legacy.yaml")
+	if err := os.WriteFile(legacyPath, []byte("sync_mode: substore_only\n"), 0o644); err != nil {
+		t.Fatalf("write legacy.yaml: %v", err)
+	}
+	legacyCfg, err := Load(legacyPath)
+	if err != nil {
+		t.Fatalf("Load legacy.yaml: %v", err)
+	}
+	if legacyCfg.GuardModeNormalized() != "exclude_only" {
+		t.Fatalf("GuardModeNormalized = %q, want exclude_only", legacyCfg.GuardModeNormalized())
+	}
+	if legacyCfg.RankingEnabled() || legacyCfg.ControllerEnabled() || legacyCfg.DiscoveryEnabled() {
+		t.Fatalf("expected ranking/controller/discovery disabled in exclude_only")
+	}
+	if !legacyCfg.CheckGeminiEnabled() || legacyCfg.CheckOpenAIEnabled() || legacyCfg.CheckClaudeEnabled() {
+		t.Fatalf("unexpected default service flags: gemini=%v openai=%v claude=%v",
+			legacyCfg.CheckGeminiEnabled(), legacyCfg.CheckOpenAIEnabled(), legacyCfg.CheckClaudeEnabled())
+	}
+
+	// 2. smart_rank defaults ranking=true, controller=false
+	rankPath := filepath.Join(tmp, "rank.yaml")
+	if err := os.WriteFile(rankPath, []byte("guard_mode: smart_rank\n"), 0o644); err != nil {
+		t.Fatalf("write rank.yaml: %v", err)
+	}
+	rankCfg, err := Load(rankPath)
+	if err != nil {
+		t.Fatalf("Load rank.yaml: %v", err)
+	}
+	if !rankCfg.RankingEnabled() || rankCfg.ControllerEnabled() || rankCfg.DiscoveryEnabled() {
+		t.Fatalf("unexpected smart_rank flags: ranking=%v controller=%v discovery=%v",
+			rankCfg.RankingEnabled(), rankCfg.ControllerEnabled(), rankCfg.DiscoveryEnabled())
+	}
+
+	// 3. smart_switch with explicit overrides
+	switchPath := filepath.Join(tmp, "switch.yaml")
+	switchYAML := `
+guard_mode: smart_switch
+discovery:
+  enabled: true
+ranking:
+  enabled: false
+  profiles:
+    claude:
+      require_residential: true
+    custom_us:
+      same_region_weight: 42
+controller:
+  targets:
+    - name: router-a
+      api_url: http://127.0.0.1:9090
+      groups:
+        - name: AI
+          confirm_delay_seconds: 0
+          fail_closed:
+            enabled: true
+`
+	if err := os.WriteFile(switchPath, []byte(switchYAML), 0o644); err != nil {
+		t.Fatalf("write switch.yaml: %v", err)
+	}
+	switchCfg, err := Load(switchPath)
+	if err != nil {
+		t.Fatalf("Load switch.yaml: %v", err)
+	}
+	if switchCfg.RankingEnabled() {
+		t.Fatal("expected explicit ranking.enabled=false to override smart_switch default")
+	}
+	if !switchCfg.ControllerEnabled() {
+		t.Fatal("expected controller enabled in smart_switch")
+	}
+	if !switchCfg.DiscoveryEnabled() {
+		t.Fatal("expected discovery enabled via explicit override")
+	}
+
+	claude := switchCfg.ResolveProfile("claude")
+	if !claude.RequireResidential || claude.ResidentialWeight != 60 {
+		t.Fatalf("expected partial claude profile patch to preserve residential_weight=60, got %+v", claude)
+	}
+	customUS := switchCfg.ResolveProfile("custom_us")
+	if customUS.SameRegionWeight != 42 || customUS.ResidentialWeight != 35 {
+		t.Fatalf("expected custom profile to inherit balanced base + override, got %+v", customUS)
+	}
+
+	grp := switchCfg.Controller.Targets[0].Groups[0]
+	if grp.EffectiveConfirmDelay() != 0 {
+		t.Fatalf("expected explicit confirm_delay_seconds=0 to be preserved, got %v", grp.EffectiveConfirmDelay())
+	}
+	if grp.EffectiveFailThreshold() != 2 || grp.EffectiveCooldownSeconds() != 180 {
+		t.Fatalf("unexpected group defaults: fail=%d cooldown=%d", grp.EffectiveFailThreshold(), grp.EffectiveCooldownSeconds())
+	}
+	if !grp.FailClosed.IsEnabled() || grp.FailClosed.EffectiveRejectProxy() != "REJECT-DROP" || !grp.FailClosed.IsForbidDirect() {
+		t.Fatalf("unexpected fail_closed defaults: %+v", grp.FailClosed)
+	}
+}
+
+func TestEndpointCheckDefaults(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "ep.yaml")
+	raw := `
+probe:
+  endpoint_checks:
+    - name: google_jetski
+      url: https://example.com/check
+`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write ep.yaml: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load ep.yaml: %v", err)
+	}
+	if len(cfg.Probe.EndpointChecks) != 1 {
+		t.Fatalf("EndpointChecks len = %d, want 1", len(cfg.Probe.EndpointChecks))
+	}
+	ep := cfg.Probe.EndpointChecks[0]
+	if ep.Method != "GET" || !ep.IsEnabled() || len(ep.RateLimitStatuses) != 2 {
+		t.Fatalf("unexpected endpoint check defaults: %+v", ep)
+	}
+	// Default confirm delay on group struct parsed with omitted confirm_delay_seconds
+	gPath := filepath.Join(tmp, "grp.yaml")
+	if err := os.WriteFile(gPath, []byte("controller:\n  targets:\n    - name: r\n      groups:\n        - name: g\n"), 0o644); err != nil {
+		t.Fatalf("write grp.yaml: %v", err)
+	}
+	gCfg, err := Load(gPath)
+	if err != nil {
+		t.Fatalf("Load grp.yaml: %v", err)
+	}
+	if got := gCfg.Controller.Targets[0].Groups[0].EffectiveConfirmDelay(); got != 5*time.Second {
+		t.Fatalf("EffectiveConfirmDelay = %v, want 5s", got)
+	}
+}
+
+func TestInvalidGuardModeReturnsError(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "bad.yaml")
+	if err := os.WriteFile(path, []byte("guard_mode: bogus\n"), 0o644); err != nil {
+		t.Fatalf("write bad.yaml: %v", err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("expected error for invalid guard_mode")
+	}
+}
+
+func TestEffectiveBlockedRegionsAndProfileRegionLists(t *testing.T) {
+	var nilCfg *Config
+	def := nilCfg.EffectiveBlockedRegions()
+	if _, ok := def["CN"]; !ok {
+		t.Fatal("expected CN in default blocked regions")
+	}
+	if _, ok := def["HK"]; !ok {
+		t.Fatal("expected HK in default blocked regions")
+	}
+
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "reg.yaml")
+	raw := `
+guard_mode: smart_switch
+ranking:
+  profiles:
+    claude:
+      excluded_regions: ["sg", "tw"]
+      allowed_regions: ["us", "jp"]
+`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write reg.yaml: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load reg.yaml: %v", err)
+	}
+	if _, ok := cfg.EffectiveBlockedRegions()["CN"]; !ok {
+		t.Fatal("expected CN in EffectiveBlockedRegions when probe.blocked_regions is omitted")
+	}
+	p := cfg.ResolveProfile("claude")
+	if len(p.ExcludedRegions) != 2 || p.ExcludedRegions[0] != "SG" || p.ExcludedRegions[1] != "TW" {
+		t.Fatalf("unexpected ExcludedRegions: %+v", p.ExcludedRegions)
+	}
+	if len(p.AllowedRegions) != 2 || p.AllowedRegions[0] != "US" || p.AllowedRegions[1] != "JP" {
+		t.Fatalf("unexpected AllowedRegions: %+v", p.AllowedRegions)
+	}
+}

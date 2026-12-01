@@ -1,22 +1,29 @@
 # Egress Guard
 
-面向 Mihomo / OpenClash 与 Sub-Store 生态的旁路出口守卫工具：定期通过独立 `mihomo` sidecar 对指定分组节点执行并发多维地区风控与延迟探测，按节点真实 `(server, port)` 与出口 IP 状态机自动隔离异常出口，并在动态换 IP 或恢复后自动放回。
+面向 Mihomo / OpenClash 与 Sub-Store 生态的旁路 AI 出口智能守卫与无感热切换工具：在独立 `mihomo` sidecar 旁路探测地区风控与限流状态的基础上，支持全量自动筛选规划 AI 节点池、多场景加权评分排序、Mihomo Controller 防抖零断连热切换，以及可选的严谨防泄露 `fail_closed` 保护。
 
-Egress Guard is a concurrent sidecar prober for Mihomo / OpenClash and Sub-Store. It probes candidate proxies through isolated listener slots for geo-restrictions and high latency, excludes affected nodes via Sub-Store or `proxy-provider` YAML exports, and automatically restores them when exit IPs rotate or recover.
+Egress Guard is a concurrent sidecar prober, weighted router, and failover controller for Mihomo / OpenClash and Sub-Store. It detects geo-restrictions and `429`/`503` rate limits, ranks standby nodes by latency, residential/native attributes, region affinity, and shared exit IP congestion, and performs hysteresis-protected hot-switching without dropping healthy long-lived connections.
 
 ## 核心特性
 
-- **无侵入旁路探测**：使用独立的 `mihomo` sidecar 进程与隔离端口，不影响现网路由器或主服务运行。
-- **精准剥离而非整节点删除**：通过 Sub-Store Script Operator 将异常节点从目标前缀分组（如 `AI专用`）中摘除，保留该节点在其他日常分组中的使用。
-- **多维探测与防抖状态机**：
-  - 结合出口 IP / 地区码（Cloudflare trace `loc`）与目标服务响应状态（如地区重定向、403/451 等）进行判定。
-  - **临时网络抖动免疫**：`ConnectError` / `ReadTimeout` 记为 `TEMP_ERROR`，不触发拉黑。
-  - **连续失败防抖**：默认连续 `2` 次确认为地区受限（`BLOCKED_GEO`）才执行排除。
-- **动态 IP 自动恢复**：定时复检已排除节点，当检测到出口 IP 变更或连续 `2` 次恢复 `OK` 时自动解除排除。
-- **最小健康节点熔断**：当可用节点数低于阈值（默认 `min_healthy_nodes: 2`）时触发熔断并保留现有可用列表，同时支持 Gotify 告警推送。
-- **双同步模式（`sync_mode`）**：
-  - `substore_only`（默认）：仅更新 Sub-Store Script Operator，由 OpenClash 按周期自动拉取。
-  - `substore_and_openclash`：同步 Sub-Store 后通过 SSH 触发 OpenClash 侧配置刷新，内置备份、语法校验与 2 分钟自动回滚保护。
+- **三级运行模式总开关（`guard_mode`）+ 独立子模块开关**：
+  - `exclude_only`：经典模式，仅排除 `BLOCKED_GEO` 风控送中节点（100% 向后兼容）。
+  - `smart_rank`：在排除之外增加 `429`/`503` 限流识别、`TEMP_ERROR` 沉底/降级与加权排序（自动更新 Sub-Store / `proxy-provider` 排序，无需操作路由器 API）。
+  - `smart_switch`：完整模式，在排序之外联动 Mihomo Controller 实现“健康零断连粘性 + 故障防抖热切换”。
+- **异步双循环热备与快慢轨（`--daemon`）**：
+  - **后台热备池收集**：定期在旁路 sidecar 并发探测候选池，提前计算评分与备用榜；可选启用 `discovery` 从全量订阅自动规划 Top-K AI 节点池，低频刷新、危机重筛，并支持通过 `PUT /providers/proxies/<name>` 热重载 provider，避免重启 OpenClash 内核。
+  - **前台主用守卫**：默认每 `60s` 仅探测策略组当前生效节点 `now`（耗时数秒），确认异常或限流后直接切换到已预热的第 1 顺位备用节点，并发送 Gotify 通知。
+- **多 AI 场景加权评分（`ranking.profiles`）**：
+  - 内置 `balanced`（住宅略优先于同区）、`claude`（住宅强优先）、`gemini`（同区亲和优先）、`gpt` 四套权重模板，结合延迟、共享 `exit_ip` 拥挤度与近期限流冷却惩罚动态排序。
+- **Google `429`/`503` 限流检测与可选分服务探测**：
+  - 支持可配置 `probe.endpoint_checks`（例如 `https://jetski-webchannel.googleapis.com`）识别 `429`/`503` 及 `/sorry/` 限流，单独归类为 `RATE_LIMITED` 降权与切换，绝不误杀进 `BLOCKED_GEO` 黑名单。
+  - 支持按需开启 `probe.services.openai` / `claude` 被动状态码/地区检测（仅被动检查响应状态）。
+- **防抖零断连热切换 & 严谨防泄露（`fail_closed`）**：
+  - 当前节点只要处于 `OK` 且未超延迟阈值就保持不动，绝不打断 WebSocket / 长连接。
+  - 启用 `fail_closed` 后：支持禁止落入 `DIRECT`（`forbid_direct`）、无合规健康节点时自动切入 `REJECT-DROP` / `REJECT` 熔断、切换或阻断时精准 `DELETE /connections/<id>` 切断旧节点残留连接，并提供 OpenWrt `fw4` (`nftables`) 路由器级 Kill-Switch 模板（[openwrt-ai-killswitch.sh](file:///opt/code/ai-node-guard/deploy/killswitch/openwrt-ai-killswitch.sh)）应对内核重启空窗期。
+
+> [!TIP]
+> **防泄露最佳实践（Claude 等强风控 AI）**：建议在 OpenClash 的 AI 规则前置屏蔽 `UDP/443`（防止 QUIC/HTTP3 绕过或回退），策略组配置中不放 `DIRECT` 并保留 `REJECT-DROP` / `REJECT`，再搭配 `fail_closed.enabled: true` 与路由器 `fw4` Kill-Switch 脚本。
 
 ## 目录结构
 
@@ -24,19 +31,28 @@ Egress Guard is a concurrent sidecar prober for Mihomo / OpenClash and Sub-Store
 .
 ├── cmd/
 │   └── egress-guard/
-│       └── main.go                 # CLI 入口
+│       └── main.go                       # CLI 入口（支持单次运行与 --daemon 异步常驻）
 ├── internal/
-│   ├── common/                     # 节点键生成、UTC+8 时间、HTTP 与 Gotify 工具
-│   ├── config/                     # YAML 配置加载与默认值
-│   ├── guard/                      # 并发调度、主流程编排与熔断控制
-│   ├── prober/                     # Mihomo sidecar 多槽位管理与多维探测
-│   ├── state/                      # 纯 Go SQLite 状态机与防抖/恢复逻辑
-│   └── syncer/                     # Sub-Store 同步、内置过滤脚本模板与 OpenClash 联动
+│   ├── common/                           # 节点键、UTC+8 时间、Gotify、地区与住宅/原生标签解析
+│   ├── config/                           # YAML 配置加载、guard_mode 与 Profile 权重解析
+│   ├── controller/                       # Mihomo REST 客户端、防抖热切换与 fail_closed 守卫
+│   ├── guard/                            # 单次编排、异步双循环 daemon 与熔断控制
+│   ├── prober/                           # Mihomo sidecar 多槽位探测、限流检查与可选 AI 探测
+│   ├── selector/                         # 加权评分引擎与全量 AI 节点池规划
+│   ├── state/                            # 纯 Go SQLite 状态机（幂等列迁移、group_states、meta）
+│   └── syncer/                           # Sub-Store Script Operator、排序防抖与 provider 导出
 ├── config/
-│   └── config.example.yaml         # 配置模板（复制为根目录 config.yaml 后使用）
-├── deploy/                         # systemd timer/service 与发布脚本
-├── docs/                           # 设计文档
-├── Makefile                        # 构建、测试与交叉编译入口
+│   └── config.example.yaml               # 完整配置模板（复制为 config.yaml 后使用）
+├── deploy/
+│   ├── ai-node-guard.service             # oneshot systemd unit
+│   ├── ai-node-guard.timer               # systemd timer
+│   ├── ai-node-guard-daemon.service      # --daemon 常驻守护 systemd unit
+│   ├── deploy.sh                         # 编译与发布脚本
+│   └── killswitch/
+│       └── openwrt-ai-killswitch.sh      # OpenWrt fw4/nftables 防泄露 Kill-Switch 模板
+├── docs/
+│   └── design.md                         # 架构与状态机设计文档
+├── Makefile
 └── go.mod
 ```
 
@@ -48,9 +64,7 @@ Egress Guard is a concurrent sidecar prober for Mihomo / OpenClash and Sub-Store
 - 将兼容的 `mihomo`（Clash Meta）二进制放入 `bin/mihomo` 并赋予可执行权限（OpenWrt 可直接指向 `/etc/openclash/core/clash_meta`）。
 
 ```bash
-# 编译当前平台单二进制
 make build
-
 # 或交叉编译 linux/amd64 与 linux/arm64
 make build-all
 ```
@@ -61,29 +75,24 @@ make build-all
 cp config/config.example.yaml config.yaml
 ```
 
-按实际环境编辑 `config.yaml`（`config.yaml` 已加入 `.gitignore`，切勿提交到仓库）：
-
-- `substore`：Sub-Store 地址、后端路径与目标 Collection 名称
-- `probe`：`include_pattern`、超时时间、`concurrency`（默认 `8`）、连续确认次数、受限地区码列表（`blocked_regions`）
-- `gotify`：告警推送配置（可选）
-- `sync_mode`：默认 `substore_only`
+按需配置 `guard_mode`（`exclude_only` / `smart_rank` / `smart_switch`）、`substore`、`probe`（含 `endpoint_checks`）、`ranking`、`controller` 与 `discovery`。`config.yaml` 已加入 `.gitignore`，切勿提交到仓库。
 
 ### 3. 运行与常用命令
 
 ```bash
-# 仅探测并记录状态，不修改 Sub-Store（推荐首次上线先观察）
+# 仅探测并预览评分榜与拟切换操作，不写入 Sub-Store/Controller
 ./bin/egress-guard --config config.yaml --dry-run
 
-# 限制探测前 N 个节点（用于快速验证）
-./bin/egress-guard --config config.yaml --dry-run --limit 5
-
-# 正式运行（探测并同步 Sub-Store）
+# 单次运行（探测 + 排序同步 + 控制器热切换检查）
 ./bin/egress-guard --config config.yaml
 
-# 强制同步当前数据库中的排除集合到 Sub-Store
-./bin/egress-guard --config config.yaml --force-sync
+# 异步常驻守护模式（后台定期维护热备池 + 前台 60s 主用守卫秒切）
+./bin/egress-guard --config config.yaml --daemon
 
-# 查看所有已追踪节点的最新状态
+# 开启 discovery 时，立即触发一次全量重筛规划
+./bin/egress-guard --config config.yaml --force-discovery
+
+# 查看所有已追踪节点的池标记、评分、延迟、类型与状态
 ./bin/egress-guard --config config.yaml --status
 ```
 
@@ -91,6 +100,7 @@ cp config/config.example.yaml config.yaml
 
 ```bash
 go test -v ./...
+go test -race ./...
 ```
 
 ## License

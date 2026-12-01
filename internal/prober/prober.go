@@ -1,4 +1,4 @@
-// Package prober manages the isolated mihomo sidecar and multi-dimensional geo-block probes.
+// Package prober manages the isolated mihomo sidecar and multi-dimensional geo-block and rate-limit probes.
 package prober
 
 import (
@@ -21,6 +21,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/jeblove/egress_guard/internal/common"
+	"github.com/jeblove/egress_guard/internal/config"
 	"github.com/jeblove/egress_guard/internal/state"
 )
 
@@ -31,7 +32,46 @@ const (
 	geminiAPIURL = "https://generativelanguage.googleapis.com/v1beta/models"
 	geminiWebURL = "https://gemini.google.com/app"
 	googleWebURL = "https://www.google.com/"
+	openAIAPIURL = "https://api.openai.com/v1/models"
+	claudeAPIURL = "https://api.anthropic.com/v1/messages"
 )
+
+// ProbeOptions controls which checks and thresholds are executed for a single proxy probe.
+type ProbeOptions struct {
+	Timeout        time.Duration
+	BlockedRegions map[string]struct{}
+	CheckGemini    bool
+	CheckOpenAI    bool
+	CheckClaude    bool
+	EndpointChecks []config.EndpointCheckConfig
+
+	// Optional endpoint URL overrides (primarily for testing).
+	CFTraceURL   string
+	GeminiAPIURL string
+	GeminiWebURL string
+	GoogleWebURL string
+	OpenAIURL    string
+	ClaudeURL    string
+}
+
+// ProbeOptionsFromConfig builds ProbeOptions from application configuration.
+func ProbeOptionsFromConfig(cfg *config.Config, timeout time.Duration, blockedRegions map[string]struct{}) ProbeOptions {
+	if cfg == nil {
+		return ProbeOptions{
+			Timeout:        timeout,
+			BlockedRegions: blockedRegions,
+			CheckGemini:    true,
+		}
+	}
+	return ProbeOptions{
+		Timeout:        timeout,
+		BlockedRegions: blockedRegions,
+		CheckGemini:    cfg.CheckGeminiEnabled(),
+		CheckOpenAI:    cfg.CheckOpenAIEnabled(),
+		CheckClaude:    cfg.CheckClaudeEnabled(),
+		EndpointChecks: cfg.Probe.EndpointChecks,
+	}
+}
 
 // Sidecar defines the minimal interface used by guard to control a proxy sidecar.
 type Sidecar interface {
@@ -99,6 +139,40 @@ func CheckGoogleWebRedirect(finalURL string) string {
 	host := strings.ToLower(parsed.Host)
 	if strings.HasSuffix(host, "google.cn") || strings.HasSuffix(host, "google.com.hk") {
 		return "google_redirect:" + host
+	}
+	return ""
+}
+
+// CheckGoogleSorry returns true when Google redirects to an automated sorry/rate-limit page.
+func CheckGoogleSorry(finalURL string) bool {
+	parsed, err := url.Parse(finalURL)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(parsed.Host)
+	return strings.HasPrefix(host, "sorry.google.") || strings.Contains(strings.ToLower(parsed.Path), "/sorry")
+}
+
+func isRateLimitStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+}
+
+func intInSlice(target int, list []int) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAnyFold(haystack string, needles []string) string {
+	lower := strings.ToLower(haystack)
+	for _, n := range needles {
+		trimmed := strings.TrimSpace(n)
+		if trimmed != "" && strings.Contains(lower, strings.ToLower(trimmed)) {
+			return trimmed
+		}
 	}
 	return ""
 }
@@ -309,8 +383,11 @@ func (m *MihomoSidecar) SelectProxy(slot int, proxyName string) error {
 	return nil
 }
 
-func doProbeGet(client *http.Client, targetURL string) (int, string, string, error) {
-	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+func doProbeRequest(client *http.Client, method, targetURL string, maxBytes int64) (int, string, string, error) {
+	if method == "" {
+		method = http.MethodGet
+	}
+	req, err := http.NewRequest(method, targetURL, nil)
 	if err != nil {
 		return 0, "", "", err
 	}
@@ -323,11 +400,15 @@ func doProbeGet(client *http.Client, targetURL string) (int, string, string, err
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
 		return resp.StatusCode, resp.Request.URL.String(), "", err
 	}
 	return resp.StatusCode, resp.Request.URL.String(), string(raw), nil
+}
+
+func doProbeGet(client *http.Client, targetURL string) (int, string, string, error) {
+	return doProbeRequest(client, http.MethodGet, targetURL, 2<<20)
 }
 
 func classifyNetworkErr(err error) string {
@@ -338,11 +419,71 @@ func classifyNetworkErr(err error) string {
 	return "network_error:ConnectError"
 }
 
-// ProbeViaProxy runs the multi-dimensional geo-block probe through the given HTTP proxy URL.
+func probeOpenAI(client *http.Client, targetURL string) string {
+	status, _, body, err := doProbeRequest(client, http.MethodGet, targetURL, 64<<10)
+	if err != nil {
+		return "TEMP_ERROR"
+	}
+	if status == http.StatusUnauthorized || (status >= 200 && status < 300) {
+		return "OK"
+	}
+	if isRateLimitStatus(status) {
+		return "RATE_LIMITED"
+	}
+	if status == http.StatusUnavailableForLegalReasons {
+		return "BLOCKED"
+	}
+	if status == http.StatusForbidden {
+		if containsAnyFold(body, []string{"unsupported_country_region_territory", "not available in your country", "country, region, or territory not supported", "region not supported"}) != "" {
+			return "BLOCKED"
+		}
+		return "TEMP_ERROR"
+	}
+	return "TEMP_ERROR"
+}
+
+func probeClaude(client *http.Client, targetURL string) string {
+	status, _, body, err := doProbeRequest(client, http.MethodGet, targetURL, 64<<10)
+	if err != nil {
+		return "TEMP_ERROR"
+	}
+	if status == http.StatusUnauthorized || status == http.StatusBadRequest || status == http.StatusMethodNotAllowed || (status >= 200 && status < 300) {
+		return "OK"
+	}
+	if isRateLimitStatus(status) {
+		return "RATE_LIMITED"
+	}
+	if status == http.StatusUnavailableForLegalReasons {
+		return "BLOCKED"
+	}
+	if status == http.StatusForbidden {
+		if containsAnyFold(body, []string{"not available in your country", "country, region", "region is not supported", "unavailable in your region"}) != "" {
+			return "BLOCKED"
+		}
+		return "TEMP_ERROR"
+	}
+	return "TEMP_ERROR"
+}
+
+// ProbeViaProxy runs the default geo-block probe through the given HTTP proxy URL.
 func ProbeViaProxy(proxyURL string, timeout time.Duration, blockedRegions map[string]struct{}) state.ProbeOutcome {
+	return ProbeViaProxyWithConfig(proxyURL, ProbeOptions{
+		Timeout:        timeout,
+		BlockedRegions: blockedRegions,
+		CheckGemini:    true,
+	})
+}
+
+// ProbeViaProxyWithConfig runs multi-dimensional geo-block, rate-limit, and per-service probes via proxyURL.
+func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutcome {
 	parsedProxy, err := url.Parse(proxyURL)
 	if err != nil {
 		return state.ProbeOutcome{Result: "TEMP_ERROR", Reason: "network_error:InvalidProxyURL"}
+	}
+
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
 	}
 
 	transport := &http.Transport{
@@ -363,22 +504,49 @@ func ProbeViaProxy(proxyURL string, timeout time.Duration, blockedRegions map[st
 		},
 	}
 
+	traceURL := opts.CFTraceURL
+	if traceURL == "" {
+		traceURL = cfTraceURL
+	}
+	gemAPI := opts.GeminiAPIURL
+	if gemAPI == "" {
+		gemAPI = geminiAPIURL
+	}
+	gemWeb := opts.GeminiWebURL
+	if gemWeb == "" {
+		gemWeb = geminiWebURL
+	}
+	gooWeb := opts.GoogleWebURL
+	if gooWeb == "" {
+		gooWeb = googleWebURL
+	}
+	oaURL := opts.OpenAIURL
+	if oaURL == "" {
+		oaURL = openAIAPIURL
+	}
+	clURL := opts.ClaudeURL
+	if clURL == "" {
+		clURL = claudeAPIURL
+	}
+
 	var exitIP, cfLoc string
-	var latencyMS int
+	var latencyMS, targetLatencyMS int
+	serviceStatus := make(map[string]string)
+	var rateLimitReason string
 
 	// 1. Cloudflare trace: real exit IP + region code (loc) + round-trip latency
 	cfStart := time.Now()
-	status, _, body, err := doProbeGet(client, cfTraceURL)
+	status, _, body, err := doProbeGet(client, traceURL)
 	latencyMS = int(time.Since(cfStart).Milliseconds())
 	if err != nil {
 		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: classifyNetworkErr(err)}
 	}
 	if status < 200 || status >= 300 {
-		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: fmt.Sprintf("network_error:HTTP%d", status)}
+		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: fmt.Sprintf("network_error:HTTP%d", status), LatencyMS: latencyMS}
 	}
 	exitIP, cfLoc = ParseCFTrace(body)
 	if cfLoc != "" {
-		if _, blocked := blockedRegions[cfLoc]; blocked {
+		if _, blocked := opts.BlockedRegions[cfLoc]; blocked {
 			return state.ProbeOutcome{
 				Result:    "BLOCKED_GEO",
 				ExitIP:    exitIP,
@@ -389,56 +557,221 @@ func ProbeViaProxy(proxyURL string, timeout time.Duration, blockedRegions map[st
 		}
 	}
 
-	// 2. Google Gemini API location check
-	status, _, body, err = doProbeGet(client, geminiAPIURL)
-	if err != nil {
-		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: classifyNetworkErr(err), LatencyMS: latencyMS}
+	// 2. Gemini / Google geo-block & rate-limit checks
+	if opts.CheckGemini {
+		gemStatus := "OK"
+		apiStart := time.Now()
+		status, _, body, err = doProbeGet(client, gemAPI)
+		targetLatencyMS = int(time.Since(apiStart).Milliseconds())
+		if err != nil {
+			return state.ProbeOutcome{
+				Result:          "TEMP_ERROR",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          classifyNetworkErr(err),
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+			}
+		}
+		if CheckGeminiAPIBlocked(status, body) {
+			serviceStatus["gemini"] = "BLOCKED"
+			return state.ProbeOutcome{
+				Result:          "BLOCKED_GEO",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          "gemini_api_location_unsupported",
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		}
+		if isRateLimitStatus(status) {
+			gemStatus = "RATE_LIMITED"
+			if rateLimitReason == "" {
+				rateLimitReason = fmt.Sprintf("rate_limited:gemini_api:HTTP%d", status)
+			}
+		}
+
+		status, finalURL, body, err := doProbeGet(client, gemWeb)
+		if err != nil {
+			return state.ProbeOutcome{
+				Result:          "TEMP_ERROR",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          classifyNetworkErr(err),
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+			}
+		}
+		if gemReason := CheckGeminiWebBlocked(finalURL, body); gemReason != "" {
+			serviceStatus["gemini"] = "BLOCKED"
+			return state.ProbeOutcome{
+				Result:          "BLOCKED_GEO",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          gemReason,
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		}
+		if isRateLimitStatus(status) {
+			gemStatus = "RATE_LIMITED"
+			if rateLimitReason == "" {
+				rateLimitReason = fmt.Sprintf("rate_limited:gemini_web:HTTP%d", status)
+			}
+		}
+
+		status, finalURL, _, err = doProbeGet(client, gooWeb)
+		if err != nil {
+			return state.ProbeOutcome{
+				Result:          "TEMP_ERROR",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          classifyNetworkErr(err),
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+			}
+		}
+		if gooReason := CheckGoogleWebRedirect(finalURL); gooReason != "" {
+			serviceStatus["gemini"] = "BLOCKED"
+			return state.ProbeOutcome{
+				Result:          "BLOCKED_GEO",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          gooReason,
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		}
+		if isRateLimitStatus(status) || CheckGoogleSorry(finalURL) {
+			gemStatus = "RATE_LIMITED"
+			if rateLimitReason == "" {
+				if CheckGoogleSorry(finalURL) {
+					rateLimitReason = "rate_limited:google_sorry"
+				} else {
+					rateLimitReason = fmt.Sprintf("rate_limited:google_web:HTTP%d", status)
+				}
+			}
+		}
+		serviceStatus["gemini"] = gemStatus
 	}
-	if CheckGeminiAPIBlocked(status, body) {
+
+	// 3. Configurable endpoint checks (e.g., jetski-webchannel.googleapis.com 429/503 detection)
+	for _, ep := range opts.EndpointChecks {
+		if !ep.IsEnabled() || strings.TrimSpace(ep.URL) == "" {
+			continue
+		}
+		epName := strings.TrimSpace(ep.Name)
+		if epName == "" {
+			epName = ep.URL
+		}
+		epStart := time.Now()
+		status, _, epBody, err := doProbeRequest(client, ep.Method, ep.URL, 64<<10)
+		epElapsed := int(time.Since(epStart).Milliseconds())
+		if targetLatencyMS == 0 {
+			targetLatencyMS = epElapsed
+		}
+		if err != nil {
+			return state.ProbeOutcome{
+				Result:          "TEMP_ERROR",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          classifyNetworkErr(err),
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		}
+		rlStatuses := ep.RateLimitStatuses
+		if len(rlStatuses) == 0 {
+			rlStatuses = []int{http.StatusTooManyRequests, http.StatusServiceUnavailable}
+		}
+		if intInSlice(status, rlStatuses) {
+			serviceStatus[epName] = "RATE_LIMITED"
+			if rateLimitReason == "" {
+				rateLimitReason = fmt.Sprintf("rate_limited:%s:HTTP%d", epName, status)
+			}
+			continue
+		}
+		if intInSlice(status, ep.BlockedStatuses) || containsAnyFold(epBody, ep.BodyBlockMarkers) != "" {
+			serviceStatus[epName] = "BLOCKED"
+			return state.ProbeOutcome{
+				Result:          "BLOCKED_GEO",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          "endpoint_blocked:" + epName,
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		}
+		serviceStatus[epName] = "OK"
+	}
+
+	// 4. Optional OpenAI / Claude passive status checks
+	if opts.CheckOpenAI {
+		serviceStatus["openai"] = probeOpenAI(client, oaURL)
+	}
+	if opts.CheckClaude {
+		serviceStatus["claude"] = probeClaude(client, clURL)
+	}
+
+	if rateLimitReason != "" {
 		return state.ProbeOutcome{
-			Result:    "BLOCKED_GEO",
-			ExitIP:    exitIP,
-			CFLoc:     cfLoc,
-			Reason:    "gemini_api_location_unsupported",
-			LatencyMS: latencyMS,
+			Result:          "RATE_LIMITED",
+			ExitIP:          exitIP,
+			CFLoc:           cfLoc,
+			Reason:          rateLimitReason,
+			RateLimitReason: rateLimitReason,
+			LatencyMS:       latencyMS,
+			TargetLatencyMS: targetLatencyMS,
+			ServiceStatus:   serviceStatus,
 		}
 	}
 
-	// 3. Gemini Web app check
-	_, finalURL, body, err := doProbeGet(client, geminiWebURL)
-	if err != nil {
-		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: classifyNetworkErr(err), LatencyMS: latencyMS}
-	}
-	if gemReason := CheckGeminiWebBlocked(finalURL, body); gemReason != "" {
-		return state.ProbeOutcome{
-			Result:    "BLOCKED_GEO",
-			ExitIP:    exitIP,
-			CFLoc:     cfLoc,
-			Reason:    gemReason,
-			LatencyMS: latencyMS,
+	// If Gemini check is disabled and user explicitly probes OpenAI/Claude only, reflect their block/rate-limit state.
+	if !opts.CheckGemini {
+		for _, svc := range []string{"claude", "openai"} {
+			st := serviceStatus[svc]
+			if st == "BLOCKED" {
+				return state.ProbeOutcome{
+					Result:          "BLOCKED_GEO",
+					ExitIP:          exitIP,
+					CFLoc:           cfLoc,
+					Reason:          svc + "_region_blocked",
+					LatencyMS:       latencyMS,
+					TargetLatencyMS: targetLatencyMS,
+					ServiceStatus:   serviceStatus,
+				}
+			}
+			if st == "RATE_LIMITED" {
+				rl := "rate_limited:" + svc
+				return state.ProbeOutcome{
+					Result:          "RATE_LIMITED",
+					ExitIP:          exitIP,
+					CFLoc:           cfLoc,
+					Reason:          rl,
+					RateLimitReason: rl,
+					LatencyMS:       latencyMS,
+					TargetLatencyMS: targetLatencyMS,
+					ServiceStatus:   serviceStatus,
+				}
+			}
 		}
 	}
 
-	// 4. Google Search redirect check
-	_, finalURL, _, err = doProbeGet(client, googleWebURL)
-	if err != nil {
-		return state.ProbeOutcome{Result: "TEMP_ERROR", ExitIP: exitIP, CFLoc: cfLoc, Reason: classifyNetworkErr(err), LatencyMS: latencyMS}
+	if len(serviceStatus) == 0 {
+		serviceStatus = nil
 	}
-	if gooReason := CheckGoogleWebRedirect(finalURL); gooReason != "" {
-		return state.ProbeOutcome{
-			Result:    "BLOCKED_GEO",
-			ExitIP:    exitIP,
-			CFLoc:     cfLoc,
-			Reason:    gooReason,
-			LatencyMS: latencyMS,
-		}
-	}
-
 	return state.ProbeOutcome{
-		Result:    "OK",
-		ExitIP:    exitIP,
-		CFLoc:     cfLoc,
-		Reason:    "",
-		LatencyMS: latencyMS,
+		Result:          "OK",
+		ExitIP:          exitIP,
+		CFLoc:           cfLoc,
+		Reason:          "",
+		LatencyMS:       latencyMS,
+		TargetLatencyMS: targetLatencyMS,
+		ServiceStatus:   serviceStatus,
 	}
 }

@@ -4,8 +4,20 @@
 
 | 版本 | 日期 | 一句话 |
 | --- | --- | --- |
+| 0.3.0 | 2026-12-01 | 进阶为 AI 节点加权智能选择、异步双循环热切换与 `fail_closed` 防泄露守卫 |
 | 0.2.0 | 2026-11-30 | 主干切换为 Go 单静态二进制，并支持单 `mihomo` 多槽位并发探测 |
 | 0.1.0 | 2026-11-29 | 完成核心探测、状态机、Sub-Store 联动及 systemd 观察模式部署 |
+
+## [0.3.0] — 2026-12-01
+
+### Feat（智能选线与无感热切换）— 加权评分、异步守护与防泄露保护
+
+- **模式总开关与向后兼容**：新增 `guard_mode`（`exclude_only` / `smart_rank` / `smart_switch`）及各子模块独立 `enabled` 开关，默认保持 `exclude_only` 兼容现有部署。
+- **Google `429`/`503` 限流识别与独立状态**：在 `prober` 中新增可配置 `endpoint_checks`（默认示例内置 `https://jetski-webchannel.googleapis.com`）与 Google `/sorry/` 识别，将限流归类为 `RATE_LIMITED` 降权与冷却，避免误杀为永久 `BLOCKED_GEO`；同时修正高延迟不再连坐同 `exit_ip` 节点。
+- **可选多 AI 服务被动检测**：支持按需开启 `probe.services.openai` / `claude` 被动状态码与地区探测。
+- **加权评分与全量池规划（`selector`）**：内置 `balanced` / `claude` / `gemini` / `gpt` 四套 Profile，综合健康状态、双延迟、住宅/原生属性、同地区亲和、共享 `exit_ip` 拥挤度与近期限流惩罚进行排序；支持 `discovery` 从全量节点低频/应急自动规划 Top-K AI 节点池，输出排序同步支持 Sub-Store Script Operator 局部槽位重排、`proxy-provider` 导出与写入签名防抖。
+- **Mihomo Controller 防抖热切换与 `fail_closed`**：支持零断连粘性、原地复测确认、冷却防抖、切前陈旧备用节点预检、嵌套组穿透、零重启 `PUT /providers/proxies/<name>` 热刷新，以及 `fail_closed`（`forbid_direct`、`REJECT-DROP` 黑洞熔断、精准 `DELETE /connections/<id>` 断链与 OpenWrt `fw4` Kill-Switch 脚本模板）。
+- **异步双循环常驻模式（`--daemon`）**：后台周期性收集并排序热备池，前台短周期盯防当前主用节点并实现秒级切换与 Gotify 通知。
 
 ## [0.2.0] — 2026-11-30
 

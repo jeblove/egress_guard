@@ -1,11 +1,14 @@
-// Command egress-guard probes proxy nodes for geo-blocks and syncs exclusions to Sub-Store.
+// Command egress-guard probes proxy nodes for geo-blocks and rate limits, ranks standby nodes, and manages hot-switching.
 package main
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/jeblove/egress_guard/internal/common"
 	"github.com/jeblove/egress_guard/internal/config"
@@ -27,10 +30,12 @@ func main() {
 	log.SetOutput(utc8LogWriter{})
 
 	configPath := flag.String("config", "config.yaml", "Path to config.yaml")
-	dryRun := flag.Bool("dry-run", false, "Probe and log without modifying Sub-Store/OpenClash")
+	dryRun := flag.Bool("dry-run", false, "Probe and preview ranking/switching without modifying Sub-Store/OpenClash/Controller")
 	forceSync := flag.Bool("force-sync", false, "Force Sub-Store/OpenClash sync even without changes")
+	forceDiscovery := flag.Bool("force-discovery", false, "Force full-pool AI node discovery regardless of refresh interval")
 	probeExcluded := flag.Bool("probe-excluded", false, "Probe already-excluded nodes immediately")
 	limit := flag.Int("limit", 0, "Limit number of nodes to probe (for testing)")
+	daemon := flag.Bool("daemon", false, "Run asynchronous dual-loop standby pool collection and active-node watchdog")
 	status := flag.Bool("status", false, "Print tracked node statuses and exit")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -54,12 +59,25 @@ func main() {
 		return
 	}
 
-	rc, err := guard.RunGuard(cfg, guard.RunOptions{
-		DryRun:        *dryRun,
-		ForceSync:     *forceSync,
-		ProbeExcluded: *probeExcluded,
-		Limit:         *limit,
-	}, nil)
+	opts := guard.RunOptions{
+		DryRun:         *dryRun,
+		ForceSync:      *forceSync,
+		ForceDiscovery: *forceDiscovery,
+		ProbeExcluded:  *probeExcluded,
+		Limit:          *limit,
+	}
+
+	if *daemon {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := guard.RunDaemon(ctx, cfg, opts, nil); err != nil {
+			log.Printf("[ERROR] %v", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	rc, err := guard.RunGuard(cfg, opts, nil)
 	if err != nil {
 		log.Printf("[ERROR] %v", err)
 		os.Exit(1)

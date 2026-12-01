@@ -1,0 +1,173 @@
+package selector
+
+import (
+	"testing"
+	"time"
+
+	"github.com/jeblove/egress_guard/internal/common"
+	"github.com/jeblove/egress_guard/internal/config"
+	"github.com/jeblove/egress_guard/internal/state"
+)
+
+func TestTierOrderingAndTempErrorSink(t *testing.T) {
+	rows := []state.NodeRow{
+		{NodeKey: "temp:443", Name: "[AI专用] Temp", Status: "TEMP_ERROR"},
+		{NodeKey: "rl:443", Name: "[AI专用] RateLim", Status: "RATE_LIMITED", ExitIP: "5.5.5.5", CFLoc: "SG", LatencyMS: 80},
+		{NodeKey: "unk:443", Name: "[AI专用] Unknown", Status: "UNKNOWN"},
+		{NodeKey: "blk:443", Name: "[AI专用] Blocked", Status: "BLOCKED_GEO", Excluded: 1, ExitIP: "9.9.9.9", CFLoc: "HK"},
+		{NodeKey: "ok:443", Name: "[AI专用] Healthy", Status: "OK", ExitIP: "8.8.8.8", CFLoc: "US", LatencyMS: 120},
+	}
+
+	profiles := config.DefaultProfiles()
+	ranked := RankNodes(rows, ScoreOptions{Profile: profiles["balanced"]})
+	wantOrder := []string{"ok:443", "unk:443", "rl:443", "temp:443", "blk:443"}
+	for i, want := range wantOrder {
+		if ranked[i].NodeKey != want {
+			t.Fatalf("pos %d: got %s (tier=%d), want %s", i, ranked[i].NodeKey, ranked[i].Tier, want)
+		}
+	}
+}
+
+func TestProfileDifferencesOnUSResidentialFailover(t *testing.T) {
+	profiles := config.DefaultProfiles()
+	rows := []state.NodeRow{
+		{
+			NodeKey:         "jp-res:443",
+			Name:            "[AI专用]🇯🇵JP01 住宅🏠",
+			Status:          "OK",
+			ExitIP:          "203.0.113.10",
+			CFLoc:           "JP",
+			LatencyMS:       140,
+			TargetLatencyMS: 160,
+		},
+		{
+			NodeKey:         "us-dc:443",
+			Name:            "[AI专用]🇺🇸US-DC-1",
+			Status:          "OK",
+			ExitIP:          "198.51.100.20",
+			CFLoc:           "US",
+			LatencyMS:       130,
+			TargetLatencyMS: 150,
+		},
+	}
+
+	// Claude favors residential strongly over same-region datacenter.
+	claudeRank := RankNodes(rows, ScoreOptions{Profile: profiles["claude"], CurrentRegion: "US"})
+	if claudeRank[0].NodeKey != "jp-res:443" {
+		t.Fatalf("claude top = %s, want jp-res:443", claudeRank[0].NodeKey)
+	}
+
+	// Gemini favors same-region affinity strongly.
+	geminiRank := RankNodes(rows, ScoreOptions{Profile: profiles["gemini"], CurrentRegion: "US"})
+	if geminiRank[0].NodeKey != "us-dc:443" {
+		t.Fatalf("gemini top = %s, want us-dc:443", geminiRank[0].NodeKey)
+	}
+
+	// Balanced picks healthy JP residential when latency is good...
+	balRank := RankNodes(rows, ScoreOptions{Profile: profiles["balanced"], CurrentRegion: "US"})
+	if balRank[0].NodeKey != "jp-res:443" {
+		t.Fatalf("balanced (good JP res) top = %s, want jp-res:443", balRank[0].NodeKey)
+	}
+
+	// ...but when remote residential degrades badly, fast US datacenter overtakes it.
+	rowsDegraded := []state.NodeRow{
+		{
+			NodeKey:         "jp-res:443",
+			Name:            "[AI专用]🇯🇵JP01 住宅🏠",
+			Status:          "OK",
+			ExitIP:          "203.0.113.10",
+			CFLoc:           "JP",
+			LatencyMS:       1600,
+			TargetLatencyMS: 1800,
+		},
+		rows[1],
+	}
+	balDegraded := RankNodes(rowsDegraded, ScoreOptions{Profile: profiles["balanced"], CurrentRegion: "US"})
+	if balDegraded[0].NodeKey != "us-dc:443" {
+		t.Fatalf("balanced (degraded JP res) top = %s, want us-dc:443", balDegraded[0].NodeKey)
+	}
+}
+
+func TestStrictConstraintsSharedIPAndRateLimitCooldown(t *testing.T) {
+	now := common.NowUTC8()
+	recentRL := now.Add(-10 * time.Minute).Format(common.TimeLayout)
+
+	rows := []state.NodeRow{
+		{NodeKey: "us-dc:443", Name: "[AI专用]🇺🇸US-DC", Status: "OK", ExitIP: "1.1.1.1", CFLoc: "US", LatencyMS: 80, ServiceStatus: `{"claude":"OK"}`},
+		{NodeKey: "sg-1:443", Name: "[AI专用] SG-1 🏠", Status: "OK", ExitIP: "50.7.21.90", CFLoc: "SG", LatencyMS: 90, ServiceStatus: `{"claude":"OK"}`},
+		{NodeKey: "sg-2:443", Name: "[AI专用] SG-2 🏠", Status: "OK", ExitIP: "50.7.21.90", CFLoc: "SG", LatencyMS: 90, LastRateLimitedAt: recentRL, ServiceStatus: `{"claude":"OK"}`},
+		{NodeKey: "tw-1:443", Name: "[AI专用] TW-1 🏠", Status: "OK", ExitIP: "61.224.1.1", CFLoc: "TW", LatencyMS: 100, ServiceStatus: `{"claude":"OK"}`},
+	}
+
+	strictProfile := config.DefaultProfiles()["claude"]
+	strictProfile.RequireResidential = true
+	strictProfile.RequiredServices = []string{"claude"}
+
+	ranked := RankNodes(rows, ScoreOptions{
+		Profile:            strictProfile,
+		RateLimitCooldownMinutes: 60,
+		RateLimitedExitIPs: map[string]struct{}{"50.7.21.90": {}},
+		Now:                now,
+	})
+
+	// tw-1 (dedicated IP, residential, claude OK) must outrank sg-1 (shared + sibling rate-limited IP) and sg-2 (cooldown),
+	// while us-dc (datacenter) drops to Tier 2 (ineligible).
+	if ranked[0].NodeKey != "tw-1:443" {
+		t.Fatalf("expected tw-1:443 on top, got %s (scores: %+v)", ranked[0].NodeKey, ranked)
+	}
+	var dcNode ScoredNode
+	for _, s := range ranked {
+		if s.NodeKey == "us-dc:443" {
+			dcNode = s
+		}
+	}
+	if dcNode.Eligible || dcNode.Tier != 2 || dcNode.IneligibleReason != "require_residential" {
+		t.Fatalf("expected us-dc ineligible Tier 2, got %+v", dcNode)
+	}
+
+	pool := SelectDiscoveryPool(ranked, 2)
+	if len(pool) != 2 {
+		t.Fatalf("SelectDiscoveryPool len = %d, want 2", len(pool))
+	}
+}
+
+func TestHardRegionBlockAndProfileAllowExclude(t *testing.T) {
+	rows := []state.NodeRow{
+		{NodeKey: "cn-ok:443", Name: "[AI专用] 🇨🇳 上海 01", Status: "OK", ExitIP: "114.114.114.114", CFLoc: "CN", LatencyMS: 20},
+		{NodeKey: "cn-name:443", Name: "[AI专用] 🇨🇳 北京直连", Status: "OK", LatencyMS: 25},
+		{NodeKey: "hk-ok:443", Name: "[AI专用] 🇭🇰 HK-01", Status: "OK", ExitIP: "1.2.3.4", CFLoc: "HK", LatencyMS: 30},
+		{NodeKey: "tw-ok:443", Name: "[AI专用] 🇨🇳TW01 / Hinet🏠", Status: "OK", ExitIP: "61.224.1.1", CFLoc: "TW", LatencyMS: 60},
+		{NodeKey: "us-ok:443", Name: "[AI专用] 🇺🇸US-01", Status: "OK", ExitIP: "8.8.8.8", CFLoc: "US", LatencyMS: 120},
+	}
+
+	// 1. Default BlockedRegions blocks CN and HK even if Status==OK, while keeping TW and US!
+	rankedDefault := RankNodes(rows, ScoreOptions{Profile: config.DefaultProfiles()["balanced"]})
+	pool := SelectDiscoveryPool(rankedDefault, 10)
+	if len(pool) != 2 || pool[0].NodeKey != "tw-ok:443" || pool[1].NodeKey != "us-ok:443" {
+		t.Fatalf("expected only TW and US in pool, got %+v", pool)
+	}
+	for _, s := range rankedDefault {
+		if s.NodeKey == "cn-ok:443" || s.NodeKey == "cn-name:443" || s.NodeKey == "hk-ok:443" {
+			if s.Tier != 6 || s.Eligible || s.Score > -900 {
+				t.Fatalf("expected blocked region node %s sunk to Tier 6 & ineligible, got %+v", s.NodeKey, s)
+			}
+		}
+	}
+
+	// 2. Profile excluded_regions & allowed_regions whitelist
+	prof := config.DefaultProfiles()["balanced"]
+	prof.AllowedRegions = []string{"US"}
+	rankedAllowed := RankNodes(rows, ScoreOptions{Profile: prof})
+	poolAllowed := SelectDiscoveryPool(rankedAllowed, 10)
+	if len(poolAllowed) != 1 || poolAllowed[0].NodeKey != "us-ok:443" {
+		t.Fatalf("expected only US with allowed_regions=[US], got %+v", poolAllowed)
+	}
+
+	profEx := config.DefaultProfiles()["balanced"]
+	profEx.ExcludedRegions = []string{"TW"}
+	rankedEx := RankNodes(rows, ScoreOptions{Profile: profEx})
+	poolEx := SelectDiscoveryPool(rankedEx, 10)
+	if len(poolEx) != 1 || poolEx[0].NodeKey != "us-ok:443" {
+		t.Fatalf("expected TW excluded via profile.excluded_regions, got %+v", poolEx)
+	}
+}

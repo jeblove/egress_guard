@@ -1,4 +1,11 @@
 # Egress Guard configuration template
+#
+# guard_mode sets module defaults (each module's `enabled` field can still override):
+#   exclude_only : classic behavior (geo-block exclusion only)
+#   smart_rank   : geo-block + 429/503 rate-limit probe + weighted ranking in Sub-Store/Provider
+#   smart_switch : smart_rank + Mihomo Controller hysteresis hot-switching + async daemon support
+guard_mode: smart_switch # exclude_only | smart_rank | smart_switch
+
 sync_mode: substore_only # substore_only | substore_and_openclash | proxy_provider
 
 # Optional proxy source (defaults to substore)
@@ -30,12 +37,26 @@ mihomo:
   controller_port: 19090
   startup_timeout_seconds: 15
 
+# Optional full-pool AI node planning across all proxies (avoids static upstream tags)
+discovery:
+  enabled: false
+  scope: all # all | pattern
+  exclude_name_pattern: "(?i)(到期|剩余|官网|流量|重置|套餐|回国|直连|DIRECT|大陆|CN|中国|香港|HK|澳门|MO|俄罗斯|RU)"
+  pool_tag: "[AI专用]" # use [AI专用] for zero router-rule changes, or e.g. [AI优选]
+  pool_size: 20
+  min_pool_healthy: 4 # triggers emergency full re-discovery when healthy pool drops below this
+  refresh_interval_hours: 24 # low-frequency re-planning to minimize upstream churn
+  sync_trigger: on_material_change # on_material_change | emergency_only | always
+
 probe:
   include_pattern: "(?i)(AI专用|AI风控排除)"
   timeout_seconds: 10
   confirm_blocked_count: 2
   recovery_ok_count: 2
   recovery_interval_hours: 6
+  temp_error_demote_count: 0 # 0 = sink to bottom in ranking; >0 = temporarily demote after N consecutive timeouts
+  temp_error_recovery_hours: 1
+  rate_limit_cooldown_minutes: 60
   blocked_regions:
     - CN
     - HK
@@ -50,6 +71,97 @@ probe:
   concurrency: 8
   # Optional max HTTP latency in ms (0 = record only, do not exclude by latency)
   max_latency_ms: 0
+  # Per-AI endpoint passive probes (enable openai/claude as needed)
+  services:
+    gemini: true
+    openai: false
+    claude: false
+  # Custom lightweight HTTP endpoint checks for 429/503 rate-limit detection
+  endpoint_checks:
+    - name: google_jetski
+      url: https://jetski-webchannel.googleapis.com
+      method: GET
+      rate_limit_statuses: [429, 503]
+      enabled: true
+
+ranking:
+  # enabled: true # defaults from guard_mode (true for smart_rank/smart_switch)
+  residential_pattern: "(?i)(🏠|住宅|家宽|ISP|Residential|Hinet|SeedNet|HKT|AT&T|Comcast|Verizon|Charter|Starlink|星链)"
+  native_pattern: "(?i)(原生|Native)"
+  default_profile: balanced
+  top_n_sync_window: 5 # debounce Sub-Store writes unless top-N order or exclusions change
+  profiles:
+    balanced:
+      residential_weight: 35
+      native_weight: 15
+      same_region_weight: 25
+      shared_ip_penalty: 12
+      max_shared_ip_penalty: 36
+      preferred_regions: { US: 15, JP: 10, SG: 10, TW: 5 }
+      soft_latency_ms: 1000
+      require_residential: false
+    claude:
+      # required_services: ["claude"]
+      # excluded_regions: ["SG"]           # extra per-profile region blacklist (CN/HK/MO/RU... already blocked globally)
+      # allowed_regions: ["US", "JP", "TW"] # optional strict region whitelist
+      residential_weight: 60
+      native_weight: 20
+      same_region_weight: 15
+      shared_ip_penalty: 15
+      max_shared_ip_penalty: 45
+      preferred_regions: { US: 15, TW: 8, JP: 8, SG: 6 }
+      soft_latency_ms: 1200
+      require_residential: false # set true (+ fail_closed.enabled=true) for strict residential-only Claude protection
+    gemini:
+      # required_services: ["gemini"]
+      residential_weight: 25
+      native_weight: 15
+      same_region_weight: 35
+      shared_ip_penalty: 15
+      max_shared_ip_penalty: 45
+      preferred_regions: { US: 15, JP: 12, SG: 10, TW: 8 }
+      soft_latency_ms: 1000
+      require_residential: false
+    gpt:
+      # required_services: ["openai"]
+      residential_weight: 20
+      native_weight: 10
+      same_region_weight: 25
+      shared_ip_penalty: 12
+      max_shared_ip_penalty: 36
+      preferred_regions: { US: 12, JP: 12, SG: 10, TW: 6 }
+      soft_latency_ms: 1000
+      require_residential: false
+
+# Mihomo REST Controller hot-switching & fail-closed anti-leakage guard
+controller:
+  # enabled: true # defaults from guard_mode (true for smart_switch)
+  targets:
+    - name: router-a
+      api_url: http://192.168.1.1:9090
+      secret: "<MIHOMO_API_SECRET>"
+      timeout_seconds: 5
+      refresh_provider: "" # optional provider name (e.g. "substore") for zero-restart PUT /providers/proxies/<name>
+      groups:
+        - name: "🤖 AI出口"
+          profile: balanced
+          nested_group_mode: unwrap # unwrap | ignore
+          only_switch_managed_nodes: true
+          switch_latency_threshold_ms: 1500
+          fail_threshold: 2
+          rate_limit_fail_threshold: 1
+          confirm_delay_seconds: 5
+          cooldown_seconds: 180
+          standby_precheck_max_age_seconds: 180
+          fail_closed:
+            enabled: false # strict anti-leakage mode: switch to REJECT-DROP when no compliant node is healthy
+            reject_proxy: REJECT-DROP
+            forbid_direct: true
+            close_connections_on_switch: blocked_only # never | blocked_only | always
+
+daemon:
+  pool_refresh_interval_minutes: 20
+  watchdog_interval_seconds: 60
 
 circuit_breaker:
   min_healthy_nodes: 2
@@ -65,21 +177,6 @@ openclash:
   hosts:
     - name: router-a
       ssh_host: root@192.168.1.1
-      ssh_options:
-        - -o
-        - ConnectTimeout=5
-      config_path: /etc/openclash/config/custom.yaml
-      provider_path: /etc/openclash/proxy_providers/substore.yaml
-      clash_bin: /etc/openclash/clash
-      clash_dir: /etc/openclash
-    - name: router-b
-      jump_host: root@jump-host
-      jump_options:
-        - -p
-        - "22"
-        - -o
-        - ConnectTimeout=10
-      ssh_host: root@192.168.2.1
       ssh_options:
         - -o
         - ConnectTimeout=5
