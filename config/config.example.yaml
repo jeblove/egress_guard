@@ -83,6 +83,16 @@ probe:
       method: GET
       rate_limit_statuses: [429, 503]
       enabled: true
+    - name: google_signaling
+      url: https://daily-cloudcode-pa.googleapis.com/v1internal:pollSignalingMessages
+      method: POST
+      rate_limit_statuses: [429, 503]
+      enabled: true
+    - name: google_jetski_signaling
+      url: https://jetski-webchannel.googleapis.com/v1internal:pollSignalingMessages
+      method: POST
+      rate_limit_statuses: [429, 503]
+      enabled: true
 
 ranking:
   # enabled: true # defaults from guard_mode (true for smart_rank/smart_switch)
