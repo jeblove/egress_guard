@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -636,5 +637,101 @@ func TestRunDaemonAsyncWatchdogFailover(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("RunDaemon did not exit cleanly after context cancel")
+	}
+}
+
+func TestShouldRunDiscoveryQualityAndBudget(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer store.Close()
+
+	now := common.NowUTC8()
+	nowStr := now.Format(common.TimeLayout)
+	_ = store.SetMeta("last_discovery_at", nowStr)
+
+	// 4 healthy nodes in pool, but all have high latency (> max_latency_ms 500) -> tier1_pool=0 < min_quality_nodes(2).
+	scoped := make([]common.Proxy, 0, 4)
+	for i := 1; i <= 4; i++ {
+		p := common.Proxy{
+			"name":   fmt.Sprintf("Node-%d", i),
+			"server": fmt.Sprintf("1.1.1.%d", i),
+			"port":   443,
+		}
+		scoped = append(scoped, p)
+		key := common.NodeKeyFromProxy(p)
+		if _, err := store.RecordProbe(p, state.ProbeOutcome{
+			Result:    "OK",
+			LatencyMS: 900,
+			ExitIP:    fmt.Sprintf("1.1.1.%d", i),
+			CFLoc:     "SG",
+		}, 2, 2); err != nil {
+			t.Fatalf("seed node %d: %v", i, err)
+		}
+		if err := store.UpdateNodeScoresAndPool([]state.NodeScoreUpdate{{NodeKey: key, QualityScore: 60, InPool: 1}}); err != nil {
+			t.Fatalf("seed pool %d: %v", i, err)
+		}
+	}
+
+	minQual := 2
+	maxRuns := 2
+	cfg := &config.Config{
+		Discovery: config.DiscoveryConfig{
+			MinPoolHealthy:       4,
+			MinQualityNodes:      &minQual,
+			EmergencyWindowHours: 6,
+			EmergencyMaxRuns:     &maxRuns,
+			RefreshIntervalHours: 24,
+		},
+		Probe: config.ProbeConfig{
+			MaxLatencyMS: 500,
+		},
+	}
+
+	var gotifyAlerts int
+	deps := Deps{
+		SendGotify: func(_ *config.Config, title, message string, priority int) bool {
+			gotifyAlerts++
+			return true
+		},
+	}
+
+	// Run 1 & 2: allowed by emergency budget
+	for run := 1; run <= 2; run++ {
+		full, emerg, _, err := shouldRunDiscovery(cfg, store, scoped, false, false, deps)
+		if err != nil {
+			t.Fatalf("run %d err: %v", run, err)
+		}
+		if !full || !emerg {
+			t.Fatalf("run %d expected full=true emerg=true, got full=%v emerg=%v", run, full, emerg)
+		}
+		if err := recordEmergencyRun(store, common.NowUTC8(), 6); err != nil {
+			t.Fatalf("record run %d: %v", run, err)
+		}
+	}
+
+	// Run 3: budget exhausted -> skips full discovery and sends 1 Gotify alert
+	full3, emerg3, _, err := shouldRunDiscovery(cfg, store, scoped, false, false, deps)
+	if err != nil {
+		t.Fatalf("run 3 err: %v", err)
+	}
+	if full3 || emerg3 {
+		t.Fatalf("run 3 expected full=false emerg=false when budget exhausted, got full=%v emerg=%v", full3, emerg3)
+	}
+	if gotifyAlerts != 1 {
+		t.Fatalf("expected 1 Gotify alert on budget exhaustion, got %d", gotifyAlerts)
+	}
+
+	// Run 4: still exhausted, should NOT spam duplicate Gotify alert
+	full4, _, _, err := shouldRunDiscovery(cfg, store, scoped, false, false, deps)
+	if err != nil {
+		t.Fatalf("run 4 err: %v", err)
+	}
+	if full4 {
+		t.Fatalf("run 4 expected full=false")
+	}
+	if gotifyAlerts != 1 {
+		t.Fatalf("expected deduplicated Gotify alert count=1, got %d", gotifyAlerts)
 	}
 }

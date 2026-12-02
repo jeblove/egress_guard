@@ -100,6 +100,10 @@ type DiscoveryConfig struct {
 	PoolTag              string  `yaml:"pool_tag"`
 	PoolSize             int     `yaml:"pool_size"`
 	MinPoolHealthy       int     `yaml:"min_pool_healthy"`
+	MinQualityNodes      *int    `yaml:"min_quality_nodes"`
+	MinTopScore          float64 `yaml:"min_top_score"`
+	EmergencyWindowHours float64 `yaml:"emergency_window_hours"`
+	EmergencyMaxRuns     *int    `yaml:"emergency_max_runs"`
 	RefreshIntervalHours float64 `yaml:"refresh_interval_hours"`
 	SyncTrigger          string  `yaml:"sync_trigger"` // on_material_change (default) | emergency_only | always
 }
@@ -609,6 +613,36 @@ func (c *Config) DiscoveryEnabled() bool {
 		return *c.Discovery.Enabled
 	}
 	return false
+}
+
+// EffectiveMinQualityNodes returns the minimum Tier-1 healthy nodes required in the discovery pool (default 2, 0 disables).
+func (d DiscoveryConfig) EffectiveMinQualityNodes() int {
+	if d.MinQualityNodes == nil {
+		return 2
+	}
+	if *d.MinQualityNodes < 0 {
+		return 0
+	}
+	return *d.MinQualityNodes
+}
+
+// EffectiveEmergencyWindowHours returns the rolling window for emergency full-discovery budget (default 6h).
+func (d DiscoveryConfig) EffectiveEmergencyWindowHours() float64 {
+	if d.EmergencyWindowHours <= 0 {
+		return 6
+	}
+	return d.EmergencyWindowHours
+}
+
+// EffectiveEmergencyMaxRuns returns the max emergency full-discovery runs per window (default 2, 0 = unlimited).
+func (d DiscoveryConfig) EffectiveEmergencyMaxRuns() int {
+	if d.EmergencyMaxRuns == nil {
+		return 2
+	}
+	if *d.EmergencyMaxRuns < 0 {
+		return 0
+	}
+	return *d.EmergencyMaxRuns
 }
 
 // RankingEnabled returns whether weighted node scoring and output ranking are active.

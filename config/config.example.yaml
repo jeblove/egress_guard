@@ -45,6 +45,10 @@ discovery:
   pool_tag: "[AI专用]" # use [AI专用] for zero router-rule changes, or e.g. [AI优选]
   pool_size: 20
   min_pool_healthy: 4 # triggers emergency full re-discovery when healthy pool drops below this
+  min_quality_nodes: 2 # triggers emergency re-discovery when Tier-1 healthy nodes drop below this (0 disables)
+  min_top_score: 0 # optional minimum top-1 pool score threshold (0 disables)
+  emergency_window_hours: 6 # rolling window for emergency full re-discovery budget
+  emergency_max_runs: 2 # max emergency full re-discoveries per window before Gotify alert (0 = unlimited)
   refresh_interval_hours: 24 # low-frequency re-planning to minimize upstream churn
   sync_trigger: on_material_change # on_material_change | emergency_only | always
 

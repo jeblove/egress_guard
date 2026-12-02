@@ -2,6 +2,7 @@
 package guard
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"regexp"
@@ -215,7 +216,95 @@ func filterDiscoveryScope(cfg *config.Config, allProxies []common.Proxy) ([]comm
 	return out, nil
 }
 
-func shouldRunDiscovery(cfg *config.Config, store *state.Store, scoped []common.Proxy, force bool) (full bool, emergency bool, existingPool map[string]struct{}, err error) {
+func evaluatePoolDegradation(cfg *config.Config, rows []state.NodeRow, scopedKeys map[string]struct{}, now time.Time) (existingPool map[string]struct{}, degradedReason string) {
+	existingPool = make(map[string]struct{})
+	healthyPoolCount := 0
+	tier1PoolCount := 0
+	topScore := 0.0
+
+	rlCooldownMin := cfg.Probe.RateLimitCooldownMinutes
+	if rlCooldownMin <= 0 {
+		rlCooldownMin = 60
+	}
+	rlCutoff := now.Add(-time.Duration(rlCooldownMin) * time.Minute)
+	maxLat := cfg.Probe.MaxLatencyMS
+
+	for _, r := range rows {
+		if _, inScope := scopedKeys[r.NodeKey]; !inScope {
+			continue
+		}
+		if r.InPool == 0 {
+			continue
+		}
+		existingPool[r.NodeKey] = struct{}{}
+		if r.Excluded != 0 || r.Status != "OK" {
+			continue
+		}
+		healthyPoolCount++
+		if r.QualityScore > topScore {
+			topScore = r.QualityScore
+		}
+		inCooldown := false
+		if r.LastRateLimitedAt != "" {
+			if rlAt, err := time.ParseInLocation(common.TimeLayout, r.LastRateLimitedAt, common.UTC8); err == nil && rlAt.After(rlCutoff) {
+				inCooldown = true
+			}
+		}
+		latOK := maxLat <= 0 || r.LatencyMS <= 0 || r.LatencyMS <= maxLat
+		if !inCooldown && latOK {
+			tier1PoolCount++
+		}
+	}
+
+	minHealthy := cfg.Discovery.MinPoolHealthy
+	if minHealthy <= 0 {
+		minHealthy = 4
+	}
+	if healthyPoolCount < minHealthy {
+		return existingPool, fmt.Sprintf("healthy_pool=%d<%d", healthyPoolCount, minHealthy)
+	}
+	if minQuality := cfg.Discovery.EffectiveMinQualityNodes(); minQuality > 0 && tier1PoolCount < minQuality {
+		return existingPool, fmt.Sprintf("tier1_pool=%d<%d", tier1PoolCount, minQuality)
+	}
+	if cfg.Discovery.MinTopScore > 0 && topScore < cfg.Discovery.MinTopScore {
+		return existingPool, fmt.Sprintf("top_score=%.1f<%.1f", topScore, cfg.Discovery.MinTopScore)
+	}
+	return existingPool, ""
+}
+
+func loadRecentEmergencyRuns(store *state.Store, now time.Time, windowHours float64) ([]string, error) {
+	raw, err := store.GetMeta("emergency_discovery_runs")
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	var items []string
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, nil
+	}
+	cutoff := now.Add(-time.Duration(windowHours * float64(time.Hour)))
+	recent := make([]string, 0, len(items))
+	for _, ts := range items {
+		if dt, err := time.ParseInLocation(common.TimeLayout, ts, common.UTC8); err == nil && !dt.Before(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	return recent, nil
+}
+
+func recordEmergencyRun(store *state.Store, now time.Time, windowHours float64) error {
+	recent, err := loadRecentEmergencyRuns(store, now, windowHours)
+	if err != nil {
+		return err
+	}
+	recent = append(recent, now.Format(common.TimeLayout))
+	raw, err := json.Marshal(recent)
+	if err != nil {
+		return err
+	}
+	return store.SetMeta("emergency_discovery_runs", string(raw))
+}
+
+func shouldRunDiscovery(cfg *config.Config, store *state.Store, scoped []common.Proxy, force bool, dryRun bool, d Deps) (full bool, emergency bool, existingPool map[string]struct{}, err error) {
 	rows, err := store.GetAllNodes()
 	if err != nil {
 		return false, false, nil, err
@@ -225,31 +314,48 @@ func shouldRunDiscovery(cfg *config.Config, store *state.Store, scoped []common.
 		scopedKeys[common.NodeKeyFromProxy(p)] = struct{}{}
 	}
 
-	existingPool = make(map[string]struct{})
-	healthyPoolCount := 0
-	for _, r := range rows {
-		if _, inScope := scopedKeys[r.NodeKey]; !inScope {
-			continue
-		}
-		if r.InPool != 0 {
-			existingPool[r.NodeKey] = struct{}{}
-			if r.Excluded == 0 && r.Status == "OK" {
-				healthyPoolCount++
-			}
-		}
-	}
+	now := common.NowUTC8()
+	existingPool, degradedReason := evaluatePoolDegradation(cfg, rows, scopedKeys, now)
 
 	if force || len(existingPool) == 0 {
 		return true, false, existingPool, nil
 	}
 
-	minHealthy := cfg.Discovery.MinPoolHealthy
-	if minHealthy <= 0 {
-		minHealthy = 4
-	}
-	if healthyPoolCount < minHealthy {
-		log.Printf("[WARNING] Discovery pool healthy count %d < min_pool_healthy %d; triggering emergency full discovery", healthyPoolCount, minHealthy)
-		return true, true, existingPool, nil
+	if degradedReason != "" {
+		maxRuns := cfg.Discovery.EffectiveEmergencyMaxRuns()
+		windowHours := cfg.Discovery.EffectiveEmergencyWindowHours()
+		if maxRuns > 0 {
+			recent, rErr := loadRecentEmergencyRuns(store, now, windowHours)
+			if rErr != nil {
+				return false, false, existingPool, rErr
+			}
+			if len(recent) >= maxRuns {
+				log.Printf("[WARNING] Emergency full discovery budget exhausted (%d/%d in %.1fh): %s", len(recent), maxRuns, windowHours, degradedReason)
+				if !dryRun && d.SendGotify != nil {
+					alertStr, _ := store.GetMeta("emergency_exhausted_alert_at")
+					shouldAlert := alertStr == ""
+					if !shouldAlert {
+						if alertDT, parseErr := time.ParseInLocation(common.TimeLayout, alertStr, common.UTC8); parseErr != nil || now.Sub(alertDT) >= time.Duration(windowHours*float64(time.Hour)) {
+							shouldAlert = true
+						}
+					}
+					if shouldAlert {
+						msg := fmt.Sprintf(
+							"最近 %.1f 小时内已触发 %d 次应急全量重筛（上限 %d 次），当前节点池仍未达标（%s）。\n已暂停继续全量重筛，请检查上游订阅或节点可用性。",
+							windowHours, len(recent), maxRuns, degradedReason,
+						)
+						d.SendGotify(cfg, "ai-node-guard 节点池质量告急", msg, 7)
+						_ = store.SetMeta("emergency_exhausted_alert_at", now.Format(common.TimeLayout))
+					}
+				}
+			} else {
+				log.Printf("[WARNING] Discovery pool degraded (%s); triggering emergency full discovery (%d/%d in %.1fh)", degradedReason, len(recent)+1, maxRuns, windowHours)
+				return true, true, existingPool, nil
+			}
+		} else {
+			log.Printf("[WARNING] Discovery pool degraded (%s); triggering emergency full discovery", degradedReason)
+			return true, true, existingPool, nil
+		}
 	}
 
 	lastStr, err := store.GetMeta("last_discovery_at")
@@ -267,7 +373,7 @@ func shouldRunDiscovery(cfg *config.Config, store *state.Store, scoped []common.
 	if refreshHours <= 0 {
 		refreshHours = 24
 	}
-	if common.NowUTC8().Sub(lastDT) >= time.Duration(refreshHours*float64(time.Hour)) {
+	if now.Sub(lastDT) >= time.Duration(refreshHours*float64(time.Hour)) {
 		return true, false, existingPool, nil
 	}
 	return false, false, existingPool, nil
@@ -515,7 +621,7 @@ func runPoolCycleWithSidecar(
 		if err != nil {
 			return stats, nil, nil, err
 		}
-		full, emerg, prevPool, discErr := shouldRunDiscovery(cfg, store, candidates, opts.ForceDiscovery)
+		full, emerg, prevPool, discErr := shouldRunDiscovery(cfg, store, candidates, opts.ForceDiscovery, opts.DryRun, d)
 		if discErr != nil {
 			return stats, nil, nil, discErr
 		}
@@ -712,7 +818,11 @@ func runPoolCycleWithSidecar(
 				return stats, sidecar, slotLocks, err
 			}
 			if stats.ranFullDiscovery {
-				_ = store.SetMeta("last_discovery_at", common.NowUTC8Str())
+				nowDT := common.NowUTC8()
+				_ = store.SetMeta("last_discovery_at", nowDT.Format(common.TimeLayout))
+				if stats.emergencyDiscovery {
+					_ = recordEmergencyRun(store, nowDT, cfg.Discovery.EffectiveEmergencyWindowHours())
+				}
 			}
 		}
 	}
