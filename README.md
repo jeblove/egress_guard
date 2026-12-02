@@ -14,13 +14,14 @@ Egress Guard is a concurrent sidecar prober, weighted router, and failover contr
   - **后台热备池收集**：定期在旁路 sidecar 并发探测候选池，提前计算评分与备用榜；可选启用 `discovery` 从全量订阅自动规划 Top-K AI 节点池，低频刷新、危机重筛，并支持通过 `PUT /providers/proxies/<name>` 热重载 provider，避免重启 OpenClash 内核。
   - **前台主用守卫**：默认每 `60s` 仅探测策略组当前生效节点 `now`（耗时数秒），确认异常或限流后直接切换到已预热的第 1 顺位备用节点，并发送 Gotify 通知。
 - **多 AI 场景加权评分（`ranking.profiles`）**：
-  - 内置 `balanced`（住宅略优先于同区）、`claude`（住宅强优先）、`gemini`（同区亲和优先）、`gpt` 四套权重模板，结合延迟、共享 `exit_ip` 拥挤度与近期限流冷却惩罚动态排序。
+  - 内置 `balanced`（住宅略优先于同区）、`claude`（住宅强优先）、`gemini`（同区亲和优先）、`gpt` 四套权重模板，结合延迟、低倍率/下载节点拥挤惩罚、共享 `exit_ip` 拥挤度与近期限流冷却惩罚动态排序。
 - **Google `429`/`503` 限流检测与可选分服务探测**：
-  - 支持可配置 `probe.endpoint_checks`（例如 `https://jetski-webchannel.googleapis.com`）识别 `429`/`503` 及 `/sorry/` 限流，单独归类为 `RATE_LIMITED` 降权与切换，绝不误杀进 `BLOCKED_GEO` 黑名单。
+  - 支持可配置 `probe.endpoint_checks`（例如 `google_daily_signaling`、`google_jetski_signaling`）识别 `429`/`503`、`/sorry/` 限流及 `User location is not supported` 地区封锁，单独归类 `RATE_LIMITED` 降权与切换，绝不误杀进 `BLOCKED_GEO` 黑名单。
   - 支持按需开启 `probe.services.openai` / `claude` 被动状态码/地区检测（仅被动检查响应状态）。
-- **防抖零断连热切换 & 严谨防泄露（`fail_closed`）**：
-  - 当前节点只要处于 `OK` 且未超延迟阈值就保持不动，绝不打断 WebSocket / 长连接。
-  - 启用 `fail_closed` 后：支持禁止落入 `DIRECT`（`forbid_direct`）、无合规健康节点时自动切入 `REJECT-DROP` / `REJECT` 熔断、切换或阻断时精准 `DELETE /connections/<id>` 切断旧节点残留连接，并提供 OpenWrt `fw4` (`nftables`) 路由器级 Kill-Switch 模板（[openwrt-ai-killswitch.sh](file:///opt/code/ai-node-guard/deploy/killswitch/openwrt-ai-killswitch.sh)）应对内核重启空窗期。
+- **防抖零断连热切换、闲时切优 & 严谨防泄露（`fail_closed` + `audit_rules`）**：
+  - 当前节点只要处于 `OK` 且未超延迟阈值就保持不动，绝不打断 WebSocket / 长连接；支持闲时低连接数下自动切回更高分优选节点（`idle_upgrade`）。
+  - 启用 `fail_closed` 后：支持禁止落入 `DIRECT`（`forbid_direct`）、无合规健康节点时自动切入 `REJECT-DROP` / `REJECT` 熔断、切换或阻断时精准 `DELETE /connections/<id>` 切断旧节点残留连接，并在切换时执行 `audit_rules` 路由防漏审计。
+  - 提供 OpenWrt `fw4` (`nftables`) 路由器级 Kill-Switch 模板（[openwrt-ai-killswitch.sh](file:///opt/code/ai-node-guard/deploy/killswitch/openwrt-ai-killswitch.sh)）应对内核重启空窗期，以及 AI 域名规则集模板（[ai-domains.yaml](file:///opt/code/ai-node-guard/deploy/rules/ai-domains.yaml)）。
 
 > [!TIP]
 > **防泄露最佳实践（Claude 等强风控 AI）**：建议在 OpenClash 的 AI 规则前置屏蔽 `UDP/443`（防止 QUIC/HTTP3 绕过或回退），策略组配置中不放 `DIRECT` 并保留 `REJECT-DROP` / `REJECT`，再搭配 `fail_closed.enabled: true` 与路由器 `fw4` Kill-Switch 脚本。
@@ -48,8 +49,10 @@ Egress Guard is a concurrent sidecar prober, weighted router, and failover contr
 │   ├── ai-node-guard.timer               # systemd timer
 │   ├── ai-node-guard-daemon.service      # --daemon 常驻守护 systemd unit
 │   ├── deploy.sh                         # 编译与发布脚本
-│   └── killswitch/
-│       └── openwrt-ai-killswitch.sh      # OpenWrt fw4/nftables 防泄露 Kill-Switch 模板
+│   ├── killswitch/
+│   │   └── openwrt-ai-killswitch.sh      # OpenWrt fw4/nftables 防泄露 Kill-Switch 模板
+│   └── rules/
+│       └── ai-domains.yaml               # ClashMeta / Mihomo AI 域名规则集模板（Claude/GPT/Gemini）
 ├── docs/
 │   └── design.md                         # 架构与状态机设计文档
 ├── Makefile
