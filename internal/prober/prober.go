@@ -695,7 +695,7 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 			}
 			continue
 		}
-		if intInSlice(status, ep.BlockedStatuses) || containsAnyFold(epBody, ep.BodyBlockMarkers) != "" {
+		if intInSlice(status, ep.BlockedStatuses) || containsAnyFold(epBody, ep.BodyBlockMarkers) != "" || CheckGeminiAPIBlocked(status, epBody) {
 			serviceStatus[epName] = "BLOCKED"
 			return state.ProbeOutcome{
 				Result:          "BLOCKED_GEO",

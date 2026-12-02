@@ -54,6 +54,7 @@ func newTestForwardProxy(t *testing.T, handler func(w http.ResponseWriter, r *ht
 
 func TestProbeViaProxyWithRateLimitAndServices(t *testing.T) {
 	var jetskiStatus int
+	var jetskiBody string
 	var googlePath string
 	var openAIStatus int
 	var openAIBody string
@@ -80,6 +81,9 @@ func TestProbeViaProxyWithRateLimitAndServices(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 		case "/jetski":
 			w.WriteHeader(jetskiStatus)
+			if jetskiBody != "" {
+				_, _ = fmt.Fprint(w, jetskiBody)
+			}
 		case "/openai":
 			w.WriteHeader(openAIStatus)
 			_, _ = fmt.Fprint(w, openAIBody)
@@ -150,5 +154,14 @@ func TestProbeViaProxyWithRateLimitAndServices(t *testing.T) {
 	out3 := ProbeViaProxyWithConfig(proxySrv.URL, baseOpts())
 	if out3.Result != "RATE_LIMITED" || out3.RateLimitReason != "rate_limited:google_sorry" {
 		t.Fatalf("unexpected outcome3: %+v", out3)
+	}
+
+	// 4. EndpointCheck 400 location unsupported -> BLOCKED_GEO
+	googlePath = ""
+	jetskiStatus = http.StatusBadRequest
+	jetskiBody = `{"error":{"status":"FAILED_PRECONDITION","message":"User location is not supported for the API use."}}`
+	out4 := ProbeViaProxyWithConfig(proxySrv.URL, baseOpts())
+	if out4.Result != "BLOCKED_GEO" || out4.Reason != "endpoint_blocked:google_jetski" || out4.ServiceStatus["google_jetski"] != "BLOCKED" {
+		t.Fatalf("unexpected outcome4: %+v", out4)
 	}
 }

@@ -87,11 +87,13 @@ probe:
       url: https://daily-cloudcode-pa.googleapis.com/v1internal:pollSignalingMessages
       method: POST
       rate_limit_statuses: [429, 503]
+      body_block_markers: ["User location is not supported"]
       enabled: true
     - name: google_jetski_signaling
       url: https://jetski-webchannel.googleapis.com/v1internal:pollSignalingMessages
       method: POST
       rate_limit_statuses: [429, 503]
+      body_block_markers: ["User location is not supported"]
       enabled: true
 
 ranking:
