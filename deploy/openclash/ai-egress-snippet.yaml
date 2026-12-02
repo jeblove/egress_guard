@@ -1,0 +1,89 @@
+# OpenClash / Mihomo 接入 AI 出口守卫最小配置片段（脱敏通用模板）
+# 将以下对应段落合并到你的 ClashMeta / OpenClash 配置文件中即可。
+
+# 1. 若使用 smart_switch 模式，需开启 Mihomo Controller API
+# external-controller: 0.0.0.0:9090
+# secret: "<your-controller-secret>"
+
+proxy-providers:
+  substore:
+    type: http
+    # 方式 A（Sub-Store 推荐）：指向 Sub-Store 聚合 Collection
+    url: "http://<substore-host>:3001/<backend-path>/download/collection/<collection-name>?target=ClashMeta"
+    # 方式 B（无 Sub-Store）：将 type 改为 file 并指向 egress-guard 导出的 output_provider.path
+    # type: file
+    path: "./proxy_providers/substore.yaml"
+    interval: 3600
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 60
+      timeout: 3000
+
+proxy-groups:
+  # 顶层 AI 出口（切勿放入 DIRECT，避免节点全部异常时真实 IP 直连泄露）
+  - name: "🤖 AI出口"
+    type: select
+    proxies:
+      - "🤖 AI出口(自动)"
+      - REJECT-DROP
+    use:
+      - substore
+    filter: "(?i)(AI专用)"
+
+  # 自动兜底组（供开机或未启用 smart_switch 时自动选择）
+  - name: "🤖 AI出口(自动)"
+    type: fallback
+    use:
+      - substore
+    filter: "(?i)(AI专用)"
+    url: https://www.gstatic.com/generate_204
+    interval: 300
+    timeout: 5000
+    lazy: true
+    expected-status: 204
+    max-failed-times: 3
+
+rule-providers:
+  anthropic:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/anthropic.mrs"
+    path: ./rule_provider/anthropic.mrs
+    interval: 86400
+
+  openai:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/openai.mrs"
+    path: ./rule_provider/openai.mrs
+    interval: 86400
+
+  google-gemini:
+    type: http
+    behavior: domain
+    format: mrs
+    url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/google-gemini.mrs"
+    path: ./rule_provider/google-gemini.mrs
+    interval: 86400
+
+  # 可选：补充 Antigravity / Cloud Code / Jetski 等新域名
+  ai-domains-extra:
+    type: http
+    behavior: classical
+    format: yaml
+    url: "https://raw.githubusercontent.com/jeblove/ai-node-guard/main/deploy/rules/ai-domains.yaml"
+    path: ./rule_provider/ai-domains-extra.yaml
+    interval: 86400
+
+rules:
+  # 仅对 AI 域名屏蔽 UDP/443 (QUIC/HTTP3)，强制走 TCP 代理防泄露，不影响国内直连
+  - AND,((NETWORK,UDP),(DST-PORT,443),(OR,((RULE-SET,anthropic),(RULE-SET,openai),(RULE-SET,google-gemini),(RULE-SET,ai-domains-extra)))),REJECT
+
+  # AI 流量统一进入 AI 出口策略组
+  - RULE-SET,anthropic,🤖 AI出口
+  - RULE-SET,openai,🤖 AI出口
+  - RULE-SET,google-gemini,🤖 AI出口
+  - RULE-SET,ai-domains-extra,🤖 AI出口

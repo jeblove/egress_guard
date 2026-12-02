@@ -1,0 +1,18 @@
+[Unit]
+Description=AI Node Guard Daemon - Async standby pool collector & Mihomo hot-switch watchdog
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=dev
+Group=dev
+WorkingDirectory=/opt/prod/ai-node-guard
+ExecStart=/opt/prod/ai-node-guard/bin/egress-guard --config /opt/prod/ai-node-guard/config.yaml --daemon
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

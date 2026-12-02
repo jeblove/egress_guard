@@ -4,11 +4,14 @@ package syncer
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,7 +30,20 @@ import (
 //go:embed sub_store_operator.js
 var embeddedOperatorTemplate string
 
-const operatorPlaceholder = "/* __BLOCKED_KEYS__ */"
+const (
+	operatorPlaceholder = "/* __BLOCKED_KEYS__ */"
+	rankedPlaceholder   = "/* __RANKED_KEYS__ */"
+	poolPlaceholder     = "/* __POOL_KEYS__ */"
+	poolTagPlaceholder  = "/* __POOL_TAG__ */"
+)
+
+// OperatorRenderOptions controls exclusion, ranking, and discovery pool tagging during sync.
+type OperatorRenderOptions struct {
+	BlockedKeys map[string]struct{}
+	RankedKeys  []string
+	PoolKeys    map[string]struct{}
+	PoolTag     string
+}
 
 type clashMetaDoc struct {
 	Proxies []common.Proxy `yaml:"proxies"`
@@ -127,30 +143,99 @@ func FetchSubStoreYAML(cfg *config.Config) ([]common.Proxy, string, error) {
 
 // RenderOperatorScript injects the sorted blocked keys JSON array into the embedded JS template.
 func RenderOperatorScript(blockedKeys map[string]struct{}) (string, error) {
-	return RenderOperatorScriptFromTemplate(embeddedOperatorTemplate, blockedKeys)
+	return RenderOperatorScriptWithOptions(OperatorRenderOptions{BlockedKeys: blockedKeys})
+}
+
+// RenderOperatorScriptWithOptions injects blocked keys, ranking order, and pool tags into the embedded JS template.
+func RenderOperatorScriptWithOptions(opts OperatorRenderOptions) (string, error) {
+	return RenderOperatorScriptFromTemplateWithOptions(embeddedOperatorTemplate, opts)
 }
 
 // RenderOperatorScriptFromTemplate injects sorted blocked keys JSON into a provided JS template.
 func RenderOperatorScriptFromTemplate(template string, blockedKeys map[string]struct{}) (string, error) {
-	if !strings.Contains(template, operatorPlaceholder) {
-		return "", fmt.Errorf("placeholder %q not found in operator template", operatorPlaceholder)
-	}
-	keys := make([]string, 0, len(blockedKeys))
-	for k := range blockedKeys {
+	return RenderOperatorScriptFromTemplateWithOptions(template, OperatorRenderOptions{BlockedKeys: blockedKeys})
+}
+
+func sortedSetSlice(m map[string]struct{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
+	return keys
+}
 
-	encoded, err := json.Marshal(keys)
+// RenderOperatorScriptFromTemplateWithOptions renders a JS operator template with exclusion, ranking, and pool options.
+func RenderOperatorScriptFromTemplateWithOptions(template string, opts OperatorRenderOptions) (string, error) {
+	if !strings.Contains(template, operatorPlaceholder) {
+		return "", fmt.Errorf("placeholder %q not found in operator template", operatorPlaceholder)
+	}
+
+	blockedJSON, err := json.Marshal(sortedSetSlice(opts.BlockedKeys))
 	if err != nil {
 		return "", fmt.Errorf("marshal blocked keys: %w", err)
 	}
-	return strings.Replace(template, operatorPlaceholder, string(encoded), 1), nil
+
+	rankedSlice := opts.RankedKeys
+	if rankedSlice == nil {
+		rankedSlice = []string{}
+	}
+	rankedJSON, err := json.Marshal(rankedSlice)
+	if err != nil {
+		return "", fmt.Errorf("marshal ranked keys: %w", err)
+	}
+
+	poolJSON, err := json.Marshal(sortedSetSlice(opts.PoolKeys))
+	if err != nil {
+		return "", fmt.Errorf("marshal pool keys: %w", err)
+	}
+
+	poolTag := strings.TrimSpace(opts.PoolTag)
+	if poolTag == "" {
+		poolTag = "[AI专用]"
+	}
+	poolTagJSON, err := json.Marshal(poolTag)
+	if err != nil {
+		return "", fmt.Errorf("marshal pool tag: %w", err)
+	}
+
+	out := strings.Replace(template, operatorPlaceholder, string(blockedJSON), 1)
+	out = strings.Replace(out, rankedPlaceholder, string(rankedJSON), 1)
+	out = strings.Replace(out, poolPlaceholder, string(poolJSON), 1)
+	out = strings.Replace(out, poolTagPlaceholder, string(poolTagJSON), 1)
+	return out, nil
+}
+
+// ComputeRankSignature produces a deterministic hash covering exclusions, pool membership, and top-N ranked keys.
+func ComputeRankSignature(blockedKeys, poolKeys map[string]struct{}, rankedKeys []string, topN int) string {
+	window := rankedKeys
+	if topN > 0 && len(window) > topN {
+		window = window[:topN]
+	}
+	payload := struct {
+		Blocked  []string `json:"b"`
+		Pool     []string `json:"p"`
+		TopRank  []string `json:"r"`
+		TotalCnt int      `json:"n"`
+	}{
+		Blocked:  sortedSetSlice(blockedKeys),
+		Pool:     sortedSetSlice(poolKeys),
+		TopRank:  window,
+		TotalCnt: len(rankedKeys),
+	}
+	raw, _ := json.Marshal(payload)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
 }
 
 // UpdateSubStoreCollection updates the Sub-Store collection Script Operator and validates the generated YAML.
 func UpdateSubStoreCollection(cfg *config.Config, blockedKeys map[string]struct{}) (string, error) {
-	scriptContent, err := RenderOperatorScript(blockedKeys)
+	return UpdateSubStoreCollectionWithOptions(cfg, OperatorRenderOptions{BlockedKeys: blockedKeys})
+}
+
+// UpdateSubStoreCollectionWithOptions updates the Sub-Store Script Operator with ranking/pool options and validates YAML.
+func UpdateSubStoreCollectionWithOptions(cfg *config.Config, opts OperatorRenderOptions) (string, error) {
+	scriptContent, err := RenderOperatorScriptWithOptions(opts)
 	if err != nil {
 		return "", err
 	}
@@ -264,7 +349,8 @@ func UpdateSubStoreCollection(cfg *config.Config, blockedKeys map[string]struct{
 	if err != nil {
 		return "", err
 	}
-	log.Printf("[INFO] Sub-Store updated (%d blocked keys) and ClashMeta YAML validated", len(blockedKeys))
+	log.Printf("[INFO] Sub-Store updated (blocked=%d, ranked=%d, pool=%d) and ClashMeta YAML validated",
+		len(opts.BlockedKeys), len(opts.RankedKeys), len(opts.PoolKeys))
 	return rawYAML, nil
 }
 
@@ -376,18 +462,51 @@ func SyncOpenClashHost(hostCfg config.OpenClashHostSpec, rawYAML string, rollbac
 	return nil
 }
 
-func isBlockedProxy(p common.Proxy, blockedKeys map[string]struct{}) bool {
+func proxyInSet(p common.Proxy, keySet map[string]struct{}) bool {
+	if len(keySet) == 0 {
+		return false
+	}
 	fullKey := common.NodeKeyFromProxy(p)
-	if _, ok := blockedKeys[fullKey]; ok {
+	if _, ok := keySet[fullKey]; ok {
 		return true
 	}
 	baseKey := common.ProxyServer(p) + ":" + common.StringField(p, "port")
-	_, ok := blockedKeys[baseKey]
+	_, ok := keySet[baseKey]
 	return ok
+}
+
+func rankIndexOf(p common.Proxy, rankMap map[string]int) int {
+	fullKey := common.NodeKeyFromProxy(p)
+	if idx, ok := rankMap[fullKey]; ok {
+		return idx
+	}
+	baseKey := common.ProxyServer(p) + ":" + common.StringField(p, "port")
+	if idx, ok := rankMap[baseKey]; ok {
+		return idx
+	}
+	return math.MaxInt
+}
+
+func stripTagClean(name, poolTag string, renameRe *regexp.Regexp) string {
+	out := name
+	if poolTag != "" {
+		tagRe := regexp.MustCompile(`(?i)\s*` + regexp.QuoteMeta(poolTag) + `\s*`)
+		out = tagRe.ReplaceAllString(out, " ")
+	}
+	if renameRe != nil {
+		out = renameRe.ReplaceAllString(out, " ")
+	}
+	out = strings.Join(strings.Fields(out), " ")
+	return strings.TrimSpace(out)
 }
 
 // ExportProxyProvider writes a filtered or renamed ClashMeta proxy-provider YAML file.
 func ExportProxyProvider(cfg *config.Config, allProxies []common.Proxy, blockedKeys map[string]struct{}) error {
+	return ExportProxyProviderWithOptions(cfg, allProxies, OperatorRenderOptions{BlockedKeys: blockedKeys})
+}
+
+// ExportProxyProviderWithOptions writes a filtered/renamed and optionally ranked ClashMeta proxy-provider YAML file.
+func ExportProxyProviderWithOptions(cfg *config.Config, allProxies []common.Proxy, opts OperatorRenderOptions) error {
 	if strings.TrimSpace(cfg.Output.ProviderPath) == "" {
 		return fmt.Errorf("output.provider_path is required for proxy_provider export")
 	}
@@ -416,10 +535,29 @@ func ExportProxyProvider(cfg *config.Config, allProxies []common.Proxy, blockedK
 	if renameTo == "" {
 		renameTo = "AI风控排除"
 	}
+	poolTag := strings.TrimSpace(opts.PoolTag)
+	if poolTag == "" {
+		poolTag = "[AI专用]"
+	}
+	discoveryMode := len(opts.PoolKeys) > 0
+
+	rankMap := make(map[string]int, len(opts.RankedKeys))
+	for idx, k := range opts.RankedKeys {
+		if _, exists := rankMap[k]; !exists {
+			rankMap[k] = idx
+		}
+	}
+
+	type activeSlot struct {
+		idx   int
+		rank  int
+		proxy common.Proxy
+	}
+	var activeSlots []activeSlot
 
 	exported := make([]common.Proxy, 0, len(allProxies))
 	for _, p := range allProxies {
-		blocked := isBlockedProxy(p, blockedKeys)
+		blocked := proxyInSet(p, opts.BlockedKeys)
 		if blocked && action == "drop" {
 			continue
 		}
@@ -427,16 +565,63 @@ func ExportProxyProvider(cfg *config.Config, allProxies []common.Proxy, blockedK
 		for k, v := range p {
 			clone[k] = v
 		}
-		if blocked && action == "rename" {
-			name := common.ProxyName(clone)
-			if renameRe.MatchString(name) {
-				clone["name"] = renameRe.ReplaceAllString(name, renameTo)
+		name := common.ProxyName(clone)
+		inPool := proxyInSet(clone, opts.PoolKeys)
+
+		if discoveryMode {
+			if blocked {
+				if renameRe.MatchString(name) {
+					clone["name"] = renameRe.ReplaceAllString(name, renameTo)
+				} else {
+					clone["name"] = stripTagClean(name, poolTag, renameRe)
+				}
+			} else if inPool {
+				hasTag := strings.Contains(strings.ToLower(name), strings.ToLower(poolTag))
+				if strings.Contains(strings.ToLower(poolTag), "ai专用") {
+					hasTag = renameRe.MatchString(name)
+				}
+				if !hasTag {
+					clone["name"] = strings.TrimSpace(poolTag + " " + name)
+				}
+				activeSlots = append(activeSlots, activeSlot{
+					idx:   len(exported),
+					rank:  rankIndexOf(clone, rankMap),
+					proxy: clone,
+				})
+			} else if renameRe.MatchString(name) || strings.Contains(strings.ToLower(name), strings.ToLower(poolTag)) {
+				clone["name"] = stripTagClean(name, poolTag, renameRe)
+			}
+		} else {
+			if blocked && action == "rename" {
+				if renameRe.MatchString(name) {
+					clone["name"] = renameRe.ReplaceAllString(name, renameTo)
+				}
+			} else if !blocked && renameRe.MatchString(name) {
+				activeSlots = append(activeSlots, activeSlot{
+					idx:   len(exported),
+					rank:  rankIndexOf(clone, rankMap),
+					proxy: clone,
+				})
 			}
 		}
+
 		exported = append(exported, clone)
 	}
 	if len(exported) == 0 {
 		return fmt.Errorf("proxy_provider export produced 0 proxies; aborting write")
+	}
+
+	if len(rankMap) > 0 && len(activeSlots) > 1 {
+		origIndices := make([]int, len(activeSlots))
+		for i, s := range activeSlots {
+			origIndices[i] = s.idx
+		}
+		sort.SliceStable(activeSlots, func(i, j int) bool {
+			return activeSlots[i].rank < activeSlots[j].rank
+		})
+		for i, slot := range activeSlots {
+			exported[origIndices[i]] = slot.proxy
+		}
 	}
 
 	rawOut, err := yaml.Marshal(clashMetaDoc{Proxies: exported})
@@ -451,27 +636,33 @@ func ExportProxyProvider(cfg *config.Config, allProxies []common.Proxy, blockedK
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("rename proxy_provider file %s: %w", outPath, err)
 	}
-	log.Printf("[INFO] Exported proxy-provider YAML (%d proxies, %d blocked, action=%s) -> %s", len(exported), len(blockedKeys), action, outPath)
+	log.Printf("[INFO] Exported proxy-provider YAML (%d proxies, %d blocked, %d ranked, action=%s) -> %s",
+		len(exported), len(opts.BlockedKeys), len(opts.RankedKeys), action, outPath)
 	return nil
 }
 
 // SyncAll updates Sub-Store, exports proxy-provider YAML, and/or syncs OpenClash hosts based on sync_mode.
 func SyncAll(cfg *config.Config, blockedKeys map[string]struct{}, allProxies []common.Proxy) error {
+	return SyncAllWithOptions(cfg, allProxies, OperatorRenderOptions{BlockedKeys: blockedKeys})
+}
+
+// SyncAllWithOptions syncs Sub-Store, proxy-provider YAML, and OpenClash hosts using full ranking/pool options.
+func SyncAllWithOptions(cfg *config.Config, allProxies []common.Proxy, opts OperatorRenderOptions) error {
 	syncMode := cfg.SyncMode
 	if syncMode == "" {
 		syncMode = "substore_only"
 	}
 
 	if syncMode == "proxy_provider" {
-		return ExportProxyProvider(cfg, allProxies, blockedKeys)
+		return ExportProxyProviderWithOptions(cfg, allProxies, opts)
 	}
 
-	rawYAML, err := UpdateSubStoreCollection(cfg, blockedKeys)
+	rawYAML, err := UpdateSubStoreCollectionWithOptions(cfg, opts)
 	if err != nil {
 		return err
 	}
 	if strings.TrimSpace(cfg.Output.ProviderPath) != "" {
-		if err := ExportProxyProvider(cfg, allProxies, blockedKeys); err != nil {
+		if err := ExportProxyProviderWithOptions(cfg, allProxies, opts); err != nil {
 			return err
 		}
 	}

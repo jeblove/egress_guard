@@ -1,67 +1,74 @@
-# 出口节点风控自动检测与排除方案（`egress-guard`）
+# 出口节点智能守卫与防抖热切换方案（`egress-guard`）
 
-> 状态：**核心功能已上线观察（`--dry-run`）**（更新时间：2026-11-29 UTC+8）
+> 状态：**Go 单静态二进制 + 智能排序与 Mihomo 防抖热切换已就绪**（更新时间：2026-12-02 UTC+8）
 
 ## 1. 背景与目标
 
-在多节点代理环境中（Sub-Store 聚合订阅 + OpenClash / Mihomo 消费），由于共享出口 IP 可能被目标服务（如 Google / Gemini）标记地区风控或重定向，导致 AI 专用出口分组不可用。
+在多节点代理环境中，仅靠剔除 `BLOCKED_GEO`（送中）节点仍存在三大痛点：
 
-本项目旨在通过旁路隔离探测定期检查目标分组中的候选节点，确认地区风控异常后按节点真实 `(server, port)` 与出口 IP 自动将其排除出目标分组，并在出口 IP 更换或风控解除后自动恢复。
+1. **自动组误选 `TEMP_ERROR` 节点**：直连超时节点留在列表前排时，`fallback` 策略组仍会选到通 `204` 但 AI 探测超时的节点。
+2. **共享出口 `429`/`503` 限流**：多节点共用同一公网出口 IP 时，晚高峰 Google 长连接端点频繁 `503` 限流，但节点本身并非永久送中，不能按 `BLOCKED_GEO` 永久拉黑。
+3. **生效滞后与长连接中断风险**：依赖订阅 `interval` 拉取响应慢，而无条件频繁切节点又会打断正在进行的 WebSocket / 长连接会话。
 
-## 2. 链路结构
+本项目通过 **“旁路热备池 + 加权评分 + Mihomo Controller 防抖热切换 + 可选 `fail_closed` 阻断”** 四层机制解决上述问题。
 
-- **OpenClash / Mihomo 侧**：
-  - 通过 `proxy-providers` 定期拉取 Sub-Store 集合输出。
-  - 目标策略组（如 `🤖 AI出口`）通过正则 `filter: '(?i)(AI专用)'` 筛选候选节点。
-- **Sub-Store 侧**：
-  - 聚合上游多个订阅源，支持通过 Script Operator 在不删除节点的前提下动态调整节点标签或属性。
-- **旁路运行环境**：
-  - 独立运行 `mihomo` 二进制作为旁路 sidecar，使用隔离本地端口逐个切换探测，不影响主路由线上连接。
+## 2. 模式开关与快慢双轨架构
 
-## 3. 核心设计原则
+### 2.1 三级运行模式（`guard_mode`）
 
-1. **按节点真实标识（IP / 服务器）而非节点名称判断与排除**：
-   - 主键：`server:port`（若存在 `ws-opts.headers.Host`，则拼为 `server:port|ws_host`，避免复用同一入口域名/端口的节点误杀）。
-   - 出口追踪：记录探测看到的真实公网 `exit_ip`。
-2. **旁路隔离探测，零干扰线上流量**：
-   - 使用独立的 `mihomo` 旁路实例和隔离端口，仅拉取匹配 `include_pattern` 的候选节点进行探测。
-3. **仅从目标分组排除，不误杀其他分组**：
-   - 在 Sub-Store 目标 Collection 中通过 Script Operator 将命中黑名单节点的名称标签 `AI专用` 替换为 `AI风控排除`（不删除节点本身）。
-   - 其他日常/通用策略组仍可正常使用该节点，且无需改动路由器规则结构。
-4. **仅排除风控异常，不因临时超时拉黑**：
-   - 连接超时、TLS 抖动等归类为 `TEMP_ERROR`（仅记录状态），不加入黑名单。
-   - 仅当明确命中地区风控信号并经防抖复测确认后，才标记为 `BLOCKED_GEO` 并排除。
-5. **动态 IP 自动复活与熔断保护**：
-   - 已排除节点以较低频率（如每 6 小时）在旁路复测；若 `exit_ip` 变更或连续 2 次探测正常，自动移出黑名单恢复使用。
-   - 若排除后剩余健康节点低于安全阈值（如 `< 2` 个），触发熔断保护停止继续剔除，并通过 Gotify 发送告警（UTC+8）。
+- **`exclude_only`**：仅排除 `BLOCKED_GEO`（与初始版本完全兼容）。
+- **`smart_rank`**：启用 `RATE_LIMITED` 识别、加权评分、Sub-Store / `proxy-provider` 健康排序与 `TEMP_ERROR` 沉底/可选降级。
+- **`smart_switch`**：在 `smart_rank` 基础上联动 Mihomo REST Controller 执行防抖零断连热切换，并支持 `--daemon` 异步双循环常驻运行。
 
-## 4. 探测判定维度
-
-1. **`https://www.cloudflare.com/cdn-cgi/trace`**：提取真实 `exit_ip` 与 `loc`（若 `loc` 为已知不支持地区，直接判定 `BLOCKED_GEO`）。
-2. **`https://generativelanguage.googleapis.com/v1beta/models`**：检测是否返回明确的地区封锁响应（`User location is not supported for the API use` / `FAILED_PRECONDITION`）。
-3. **`https://gemini.google.com/app` 与 `https://www.google.com/`**：无 Cookie 桌面 UA 检测是否重定向至受限域名（如 `google.cn` / `google.com.hk`）或地区不可用提示。
-
-## 5. 同步模式开关（`sync_mode`）
-
-- **`substore_only`（默认）**：仅更新 Sub-Store 黑名单/过滤脚本，并对生成的 YAML 执行 `yaml.safe_load` 语法校验；等待消费端按 `interval` 自动拉取生效。
-- **`substore_and_openclash`（可选）**：更新 Sub-Store 并校验 YAML 语法后，按安全规范同步目标 OpenClash 设备（**备份原配置 → 本地语法校验 → 部署 2 分钟定时自动回滚 → 重载/刷新 provider → 验证通过后取消回滚**）。
-
-## 6. 目录结构
+### 2.2 快慢双轨与零内核重启
 
 ```text
-egress-guard/
-├── src/egress_guard/        # 核心源码与 sub_store_operator.js 模板
-├── config/config.example.yaml
-├── deploy/                  # systemd unit 与部署脚本
-├── docs/                    # 设计文档
-├── tests/                   # 单元测试
-├── bin/mihomo               # 复用的 clash_meta / mihomo 二进制（gitignored）
-├── config.yaml              # 运行时配置（gitignored）
-└── data/state.db            # SQLite 状态库（gitignored）
+[慢轨: 后台热备池循环 / 低频 Discovery]
+  全量或池内节点并发探测 -> SQLite 状态与评分 -> 按防抖签名 PATCH Sub-Store
+  -> 可选 PUT /providers/proxies/<name> 热重载（不重启 OpenClash 内核）
+
+[快轨: 前台主用守卫循环 (60s)]
+  GET /proxies/<group> -> 仅探测当前生效节点 now -> 健康则保持不动（零断连）
+  -> 确认故障/限流 -> 从热备池取第 1 合规健康节点 -> PUT /proxies/<group> 秒切 + Gotify 通知
 ```
 
-## 7. 实施检查与演进路线
+## 3. 核心状态机与评分机制
 
-- [x] 核对消费端 OpenClash `custom.yaml` `proxy-providers` 与 `(?i)(AI专用)` 过滤结构。
-- [x] 建立独立部署目录与 `systemd` 定时任务（当前以 `--dry-run` 观察模式运行）。
-- [ ] 正式同步稳定运行数天后，保留 Python 版本至独立分支，主干迁移至 Go 单静态二进制实现（支持 OpenWrt 单机直接部署与原生并发探测）。
+### 3.1 探测判定维度与状态流转
+
+1. **`https://www.cloudflare.com/cdn-cgi/trace`**：提取真实 `exit_ip`、`loc` 与基础 RTT `latency_ms`。
+2. **`generativelanguage.googleapis.com` / `gemini.google.com` / `www.google.com`**：检测地区封锁、`429`/`503` 及 `/sorry/` 限流，记录 `target_latency_ms`。
+3. **可配置 `endpoint_checks`**（如 `google_jetski`、`google_signaling`、`google_jetski_signaling`）：轻量检查 `429`/`503` 限流响应及 `body_block_markers` 地区封锁文本。
+4. **可选 `services.openai` / `services.claude` 与 `ip_intel`**：被动检查对应服务接口 HTTP 状态与地区提示（Claude 同时检查 `api.anthropic.com` 与 `claude.ai`），分别写入 `service_status` JSON，供策略组 Profile 按服务过滤；支持可选 `ip_intel` 进行真实 ASN/ISP 住宅属性校验。
+
+状态分层：
+- `BLOCKED_GEO`：连续命中 `confirm_blocked_count`（默认 `2`）后排除，并连坐传播至同一 `exit_ip` 的活跃节点（受 `circuit_breaker` 保护）。
+- `RATE_LIMITED`：绝不触发 `BLOCKED_GEO` 拉黑；触发热切换（默认阈值 `1`）并在评分中施加时间衰减冷却惩罚，同时对其同 `exit_ip` 兄弟节点施加软降权。
+- `HIGH_LATENCY` / `TEMP_ERROR`：不连坐同 IP 兄弟节点；`TEMP_ERROR` 默认排序沉底，若配置 `temp_error_demote_count > 0` 可按独立短周期（如 `1h`）临时移出并快速恢复。
+
+### 3.2 多场景加权评分（`internal/selector`）
+
+`Tier 1 (OK+合规) > Tier 2 (OK+不满足Profile严格约束) > Tier 3 (UNKNOWN) > Tier 4 (RATE_LIMITED/HIGH_LATENCY/SUSPECT) > Tier 5 (TEMP_ERROR) > Tier 6 (BLOCKED/EXCLUDED)`
+
+内置四套权重预设：`balanced`、`claude`、`gemini`、`gpt`，综合计算：健康基础分 + 延迟曲线分 + 住宅/原生权重 + 同地区亲和（热切时）+ 偏好地区权重 − 低倍率/下载节点拥挤惩罚 − 共享 `exit_ip` 拥挤惩罚 − 近期限流冷却惩罚 + 稳定性微调。当节点池健康/优质节点数或 Top-1 评分低于阈值时触发应急全量重筛，并受滑动窗口预算与 Gotify 告急告警保护。
+
+## 4. 防泄露谨慎模式（`fail_closed`）
+
+针对对真实 IP / 地区敏感的 AI 场景，支持纵深防泄露保护：
+
+1. **`forbid_direct` 守卫**：发现策略组处于 `DIRECT` 时立即强制切往最优健康节点（或 `REJECT-DROP`）并关闭原有 `DIRECT` 连接；并在 `--dry-run` / 运行日志中审计组内是否误含 `DIRECT`。
+2. **黑洞熔断**：当不存在任何满足 Profile 约束的健康节点时，自动将策略组切至 `REJECT-DROP`（或降级至 `REJECT`）并推送高优告警；待合规节点恢复后自动切回。
+3. **精准断链**：切换或阻断时按 `close_connections_on_switch`（`blocked_only` / `always` / `never`）通过 `DELETE /connections/<id>` 仅清理经过该策略组与旧节点的活跃连接。
+4. **路由器级兜底**：提供 `deploy/killswitch/openwrt-ai-killswitch.sh`，在 OpenWrt `fw4` (`nftables`) 层拦截 OpenClash 重启空窗期的直连转发。
+
+## 5. 目录结构
+
+- `cmd/egress-guard/`：CLI 入口（单次运行 / `--daemon` / `--dry-run` / `--force-discovery` / `--status`）
+- `internal/config/`：YAML 解析、`guard_mode` 预设与 Profile 权重合并
+- `internal/common/`：节点标识、UTC+8、Gotify、地区与住宅/原生标签解析
+- `internal/state/`：纯 Go SQLite 状态机、幂等列迁移、`group_states` 与 `meta`
+- `internal/prober/`：`mihomo` 多槽位并发 sidecar 与多维探测
+- `internal/selector/`：加权评分引擎与全量 AI 节点池规划
+- `internal/syncer/`：Sub-Store Script Operator、签名防抖、`proxy-provider` 导出与 SSH 安全联动
+- `internal/controller/`：Mihomo REST 客户端、防抖热切换与 `fail_closed` 守卫
+- `internal/guard/`：单次编排与异步双循环守护调度

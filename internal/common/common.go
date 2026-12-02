@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -196,4 +197,63 @@ func SendGotify(cfg *config.Config, title, message string, priority int) bool {
 		return false
 	}
 	return true
+}
+
+type regionRule struct {
+	code    string
+	pattern *regexp.Regexp
+}
+
+var regionRules = []regionRule{
+	// Taiwan MUST precede CN/🇨🇳 so entries like "🇨🇳TW01" resolve to TW rather than CN.
+	{code: "TW", pattern: regexp.MustCompile(`(?i)(🇹🇼|台湾|臺灣|台北|新北|台中|高雄|hinet|seednet|(?:^|[^a-z])tw(?:$|[^a-z]))`)},
+	{code: "HK", pattern: regexp.MustCompile(`(?i)(🇭🇰|香港|hkt|hkbn|(?:^|[^a-z])hk(?:$|[^a-z]))`)},
+	{code: "MO", pattern: regexp.MustCompile(`(?i)(🇲🇴|澳门|澳門|(?:^|[^a-z])mo(?:$|[^a-z]))`)},
+	{code: "JP", pattern: regexp.MustCompile(`(?i)(🇯🇵|日本|东京|東京|大阪|(?:^|[^a-z])jp(?:$|[^a-z]))`)},
+	{code: "SG", pattern: regexp.MustCompile(`(?i)(🇸🇬|新加坡|狮城|獅城|(?:^|[^a-z])sg(?:$|[^a-z]))`)},
+	{code: "US", pattern: regexp.MustCompile(`(?i)(🇺🇸|美国|美國|洛杉矶|洛杉磯|圣何塞|聖何塞|凤凰城|鳳凰城|西雅图|西雅圖|纽约|紐約|芝加哥|达拉斯|達拉斯|硅谷|at&t|comcast|verizon|starlink|(?:^|[^a-z])us(?:$|[^a-z]))`)},
+	{code: "GB", pattern: regexp.MustCompile(`(?i)(🇬🇧|英国|英國|伦敦|倫敦|(?:^|[^a-z])(?:uk|gb)(?:$|[^a-z]))`)},
+	{code: "KR", pattern: regexp.MustCompile(`(?i)(🇰🇷|韩国|韓國|首尔|首爾|(?:^|[^a-z])kr(?:$|[^a-z]))`)},
+	{code: "DE", pattern: regexp.MustCompile(`(?i)(🇩🇪|德国|德國|法兰克福|法蘭克福|(?:^|[^a-z])de(?:$|[^a-z]))`)},
+	{code: "NL", pattern: regexp.MustCompile(`(?i)(🇳🇱|荷兰|荷蘭|阿姆斯特丹|(?:^|[^a-z])nl(?:$|[^a-z]))`)},
+	{code: "FR", pattern: regexp.MustCompile(`(?i)(🇫🇷|法国|法國|巴黎|(?:^|[^a-z])fr(?:$|[^a-z]))`)},
+	{code: "CA", pattern: regexp.MustCompile(`(?i)(🇨🇦|加拿大|多伦多|多倫多|温哥华|溫哥華|(?:^|[^a-z])ca(?:$|[^a-z]))`)},
+	{code: "AU", pattern: regexp.MustCompile(`(?i)(🇦🇺|澳大利亚|澳洲|悉尼|墨尔本|(?:^|[^a-z])au(?:$|[^a-z]))`)},
+	{code: "RU", pattern: regexp.MustCompile(`(?i)(🇷🇺|俄罗斯|俄羅斯|莫斯科|(?:^|[^a-z])ru(?:$|[^a-z]))`)},
+	{code: "TR", pattern: regexp.MustCompile(`(?i)(🇹🇷|土耳其|(?:^|[^a-z])tr(?:$|[^a-z]))`)},
+	{code: "NG", pattern: regexp.MustCompile(`(?i)(🇳🇬|尼日利亚|尼日利亞|(?:^|[^a-z])ng(?:$|[^a-z]))`)},
+	{code: "PH", pattern: regexp.MustCompile(`(?i)(🇵🇭|菲律宾|菲律賓|(?:^|[^a-z])ph(?:$|[^a-z]))`)},
+	{code: "MY", pattern: regexp.MustCompile(`(?i)(🇲🇾|马来西亚|馬來西亞|(?:^|[^a-z])my(?:$|[^a-z]))`)},
+	{code: "IN", pattern: regexp.MustCompile(`(?i)(🇮🇳|印度|(?:^|[^a-z])in(?:$|[^a-z]))`)},
+	{code: "TH", pattern: regexp.MustCompile(`(?i)(🇹🇭|泰国|泰國|(?:^|[^a-z])th(?:$|[^a-z]))`)},
+	{code: "VN", pattern: regexp.MustCompile(`(?i)(🇻🇳|越南|(?:^|[^a-z])vn(?:$|[^a-z]))`)},
+	{code: "ID", pattern: regexp.MustCompile(`(?i)(🇮🇩|印尼|(?:^|[^a-z])id(?:$|[^a-z]))`)},
+	{code: "BR", pattern: regexp.MustCompile(`(?i)(🇧🇷|巴西|(?:^|[^a-z])br(?:$|[^a-z]))`)},
+	{code: "AR", pattern: regexp.MustCompile(`(?i)(🇦🇷|阿根廷|(?:^|[^a-z])ar(?:$|[^a-z]))`)},
+	{code: "CN", pattern: regexp.MustCompile(`(?i)(🇨🇳|中国|中國|大陆|大陸|(?:^|[^a-z])cn(?:$|[^a-z]))`)},
+}
+
+// InferRegionFromName parses an ISO-2 region code from a proxy display name as a fallback when cf_loc is absent.
+func InferRegionFromName(name string) string {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return ""
+	}
+	for _, r := range regionRules {
+		if r.pattern.MatchString(trimmed) {
+			return r.code
+		}
+	}
+	return ""
+}
+
+// ClassifyIPType classifies a proxy into residential, native, or datacenter using compiled name patterns.
+func ClassifyIPType(name string, residentialRe, nativeRe *regexp.Regexp) string {
+	if residentialRe != nil && residentialRe.MatchString(name) {
+		return "residential"
+	}
+	if nativeRe != nil && nativeRe.MatchString(name) {
+		return "native"
+	}
+	return "datacenter"
 }
