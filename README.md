@@ -51,15 +51,21 @@ Egress Guard is a concurrent sidecar prober, weighted router, and failover contr
 │   ├── deploy.sh                         # 编译与发布脚本
 │   ├── killswitch/
 │   │   └── openwrt-ai-killswitch.sh      # OpenWrt fw4/nftables 防泄露 Kill-Switch 模板
+│   ├── openclash/
+│   │   └── ai-egress-snippet.yaml        # OpenClash / Mihomo 通用最小接入片段模板
 │   └── rules/
 │       └── ai-domains.yaml               # ClashMeta / Mihomo AI 域名规则集模板（Claude/GPT/Gemini）
 ├── docs/
-│   └── design.md                         # 架构与状态机设计文档
+│   ├── design.md                         # 架构与状态机设计文档
+│   └── setup-guide.md                    # 首次接入指南（Sub-Store + OpenClash / 无 Sub-Store）
 ├── Makefile
 └── go.mod
 ```
 
 ## 快速开始
+
+> [!NOTE]
+> **首次接入（从零配置 Sub-Store + OpenClash）**：请先阅读 [setup-guide.md](file:///opt/code/ai-node-guard/docs/setup-guide.md) 与通用配置片段 [ai-egress-snippet.yaml](file:///opt/code/ai-node-guard/deploy/openclash/ai-egress-snippet.yaml)（亦支持无 Sub-Store 的纯本地/URL 导出模式）。
 
 ### 1. 构建准备
 
