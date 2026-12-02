@@ -529,6 +529,43 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		return params.Store.SaveGroupState(next)
 	}
 
+	// Respect manual router switches for a configurable grace window so automation never fights the user.
+	if !isDirectViolation && !isRejectNow && gs != nil {
+		if lockMin := params.Group.EffectiveManualOverrideLockMinutes(); lockMin > 0 {
+			if gs.ActiveNode != "" && gs.ActiveNode != effectiveNow {
+				until := now.Add(time.Duration(lockMin) * time.Minute)
+				nextGS := *gs
+				nextGS.ActiveNode = effectiveNow
+				nextGS.ActiveFailStreak = 0
+				nextGS.IdleUpgradeStreak = 0
+				nextGS.FailClosedActive = 0
+				nextGS.ManualOverrideUntil = until.Format(common.TimeLayout)
+				if err := saveState(nextGS); err != nil {
+					return res, err
+				}
+				res.Action = "KEEP"
+				res.Reason = fmt.Sprintf("manual_override_locked:%dm(%s)", lockMin, reason)
+				return res, nil
+			}
+			if gs.ActiveNode == effectiveNow && gs.ManualOverrideUntil != "" {
+				until, parseErr := time.ParseInLocation(common.TimeLayout, gs.ManualOverrideUntil, common.UTC8)
+				if parseErr == nil && now.Before(until) {
+					remMin := int(until.Sub(now).Minutes()) + 1
+					nextGS := *gs
+					nextGS.ActiveFailStreak = 0
+					nextGS.IdleUpgradeStreak = 0
+					if err := saveState(nextGS); err != nil {
+						return res, err
+					}
+					res.Action = "KEEP"
+					res.Reason = fmt.Sprintf("manual_override_locked:%dm_remaining(%s)", remMin, reason)
+					return res, nil
+				}
+				gs.ManualOverrideUntil = ""
+			}
+		}
+	}
+
 	cooldownRemaining := func() int {
 		if gs == nil || gs.LastSwitchAt == "" {
 			return 0

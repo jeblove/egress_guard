@@ -260,6 +260,7 @@ type ControllerGroupConfig struct {
 	ConfirmDelaySeconds          float64          `yaml:"confirm_delay_seconds"`
 	CooldownSeconds              int              `yaml:"cooldown_seconds"`
 	StandbyPrecheckMaxAgeSeconds int              `yaml:"standby_precheck_max_age_seconds"`
+	ManualOverrideLockMinutes    *int             `yaml:"manual_override_lock_minutes"`
 	UpgradeOnIdle                bool             `yaml:"upgrade_on_idle"`
 	UpgradeScoreDelta            float64          `yaml:"upgrade_score_delta"`
 	IdleMaxConnections           int              `yaml:"idle_max_connections"`
@@ -336,6 +337,17 @@ func (g ControllerGroupConfig) EffectiveCooldownSeconds() int {
 		return 180
 	}
 	return g.CooldownSeconds
+}
+
+// EffectiveManualOverrideLockMinutes returns how long a detected manual router switch is respected (default 30 minutes, 0 disables).
+func (g ControllerGroupConfig) EffectiveManualOverrideLockMinutes() int {
+	if g.ManualOverrideLockMinutes == nil {
+		return 30
+	}
+	if *g.ManualOverrideLockMinutes < 0 {
+		return 0
+	}
+	return *g.ManualOverrideLockMinutes
 }
 
 // EffectivePrecheckMaxAgeSeconds returns the max probe age before prechecking a standby candidate.

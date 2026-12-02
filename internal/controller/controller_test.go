@@ -563,3 +563,112 @@ func TestEvaluateGroupRuleAudit(t *testing.T) {
 		t.Fatalf("expected leak risk + missing claude rule warnings, got %+v", res.AuditWarnings)
 	}
 }
+
+func TestEvaluateGroupManualOverrideLock(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 2, 22, 0, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+
+	// Pretend the daemon previously tracked node A, and the user manually switched to node B (even if node B looks blocked).
+	if err := store.SaveGroupState(state.GroupState{
+		TargetName: "home",
+		GroupName:  "🤖 AI出口",
+		ActiveNode: "[AI专用]🇸🇬SG01",
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("save initial group state: %v", err)
+	}
+
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "1.1.1.1:443",
+			Name:        "[AI专用]🇸🇬SG01",
+			InPool:      1,
+			Status:      "OK",
+			LatencyMS:   120,
+			LastProbeAt: nowStr,
+			ExitIP:      "1.1.1.1",
+			CFLoc:       "SG",
+		},
+		{
+			NodeKey:     "2.2.2.2:443",
+			Name:        "[AI专用]🇨🇳TW01",
+			InPool:      1,
+			Status:      "BLOCKED_GEO",
+			LatencyMS:   180,
+			LastProbeAt: nowStr,
+			ExitIP:      "2.2.2.2",
+			CFLoc:       "TW",
+		},
+	}
+
+	fc := newFakeController()
+	fc.proxies["🤖 AI出口"] = &ProxyInfo{
+		Name: "🤖 AI出口",
+		Type: "Selector",
+		Now:  "[AI专用]🇨🇳TW01",
+		All:  []string{"[AI专用]🇸🇬SG01", "[AI专用]🇨🇳TW01"},
+	}
+
+	// 1. First run after manual switch -> locks for 30m and does NOT overwrite user selection.
+	res1, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  config.ControllerGroupConfig{Name: "🤖 AI出口"},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Store:  store,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("evaluate group 1: %v", err)
+	}
+	if res1.Action != "KEEP" || !strings.HasPrefix(res1.Reason, "manual_override_locked:30m") {
+		t.Fatalf("expected manual_override_locked:30m, got action=%s reason=%s", res1.Action, res1.Reason)
+	}
+	if len(fc.selectCalls) != 0 {
+		t.Fatalf("expected no SelectProxy calls during manual lock, got %+v", fc.selectCalls)
+	}
+
+	// 2. 10 minutes later -> still locked.
+	res2, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  config.ControllerGroupConfig{Name: "🤖 AI出口"},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Store:  store,
+		Rows:   rows,
+		Now:    now.Add(10 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("evaluate group 2: %v", err)
+	}
+	if res2.Action != "KEEP" || !strings.Contains(res2.Reason, "manual_override_locked:") {
+		t.Fatalf("expected remaining manual lock, got action=%s reason=%s", res2.Action, res2.Reason)
+	}
+	if len(fc.selectCalls) != 0 {
+		t.Fatalf("expected no SelectProxy calls while lock active, got %+v", fc.selectCalls)
+	}
+
+	// 3. 31 minutes later -> lock expired, switches back to healthy SG01.
+	res3, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  config.ControllerGroupConfig{Name: "🤖 AI出口"},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Store:  store,
+		Rows:   rows,
+		Now:    now.Add(31 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("evaluate group 3: %v", err)
+	}
+	if res3.Action != "SWITCH" || res3.TargetNode != "[AI专用]🇸🇬SG01" {
+		t.Fatalf("expected SWITCH to SG01 after lock expiry, got action=%s target=%s reason=%s", res3.Action, res3.TargetNode, res3.Reason)
+	}
+}

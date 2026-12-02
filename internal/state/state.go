@@ -83,8 +83,9 @@ type GroupState struct {
 	LastSwitchFrom    string
 	LastSwitchTo      string
 	LastSwitchReason  string
-	FailClosedActive  int
-	UpdatedAt         string
+	FailClosedActive    int
+	ManualOverrideUntil string
+	UpdatedAt           string
 }
 
 // NodeScoreUpdate represents a batch update of computed score and discovery pool membership.
@@ -185,6 +186,7 @@ CREATE TABLE IF NOT EXISTS group_states (
     last_switch_to TEXT NOT NULL DEFAULT '',
     last_switch_reason TEXT NOT NULL DEFAULT '',
     fail_closed_active INTEGER NOT NULL DEFAULT 0,
+    manual_override_until TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (target_name, group_name)
 );
@@ -229,7 +231,10 @@ CREATE INDEX IF NOT EXISTS idx_probe_logs_key ON probe_logs(node_key);
 	if err := s.ensureColumn("probe_logs", "target_latency_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return s.ensureColumn("group_states", "idle_upgrade_streak", "INTEGER NOT NULL DEFAULT 0")
+	if err := s.ensureColumn("group_states", "idle_upgrade_streak", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return s.ensureColumn("group_states", "manual_override_until", "TEXT NOT NULL DEFAULT ''")
 }
 
 func (s *Store) ensureColumn(table, column, colDef string) error {
@@ -727,7 +732,7 @@ func (s *Store) GetGroupState(targetName, groupName string) (*GroupState, error)
 	const q = `
 SELECT target_name, group_name, active_node, active_fail_streak, idle_upgrade_streak,
        last_switch_at, last_switch_from, last_switch_to, last_switch_reason,
-       fail_closed_active, updated_at
+       fail_closed_active, manual_override_until, updated_at
 FROM group_states
 WHERE target_name = ? AND group_name = ?
 `
@@ -736,7 +741,7 @@ WHERE target_name = ? AND group_name = ?
 	err := row.Scan(
 		&gs.TargetName, &gs.GroupName, &gs.ActiveNode, &gs.ActiveFailStreak, &gs.IdleUpgradeStreak,
 		&gs.LastSwitchAt, &gs.LastSwitchFrom, &gs.LastSwitchTo, &gs.LastSwitchReason,
-		&gs.FailClosedActive, &gs.UpdatedAt,
+		&gs.FailClosedActive, &gs.ManualOverrideUntil, &gs.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
 		return nil, nil
@@ -759,9 +764,9 @@ func (s *Store) SaveGroupState(gs GroupState) error {
 INSERT INTO group_states (
     target_name, group_name, active_node, active_fail_streak, idle_upgrade_streak,
     last_switch_at, last_switch_from, last_switch_to, last_switch_reason,
-    fail_closed_active, updated_at
+    fail_closed_active, manual_override_until, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(target_name, group_name) DO UPDATE SET
     active_node = excluded.active_node,
     active_fail_streak = excluded.active_fail_streak,
@@ -771,13 +776,14 @@ ON CONFLICT(target_name, group_name) DO UPDATE SET
     last_switch_to = excluded.last_switch_to,
     last_switch_reason = excluded.last_switch_reason,
     fail_closed_active = excluded.fail_closed_active,
+    manual_override_until = excluded.manual_override_until,
     updated_at = excluded.updated_at
 `
 	if _, err := s.db.Exec(
 		q,
 		gs.TargetName, gs.GroupName, gs.ActiveNode, gs.ActiveFailStreak, gs.IdleUpgradeStreak,
 		gs.LastSwitchAt, gs.LastSwitchFrom, gs.LastSwitchTo, gs.LastSwitchReason,
-		gs.FailClosedActive, gs.UpdatedAt,
+		gs.FailClosedActive, gs.ManualOverrideUntil, gs.UpdatedAt,
 	); err != nil {
 		return fmt.Errorf("save group_state %s/%s: %w", gs.TargetName, gs.GroupName, err)
 	}

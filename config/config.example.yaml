@@ -166,6 +166,7 @@ controller:
           confirm_delay_seconds: 5
           cooldown_seconds: 180
           standby_precheck_max_age_seconds: 180
+          manual_override_lock_minutes: 30 # lock auto-switching when manual proxy change is detected (0 disables)
           upgrade_on_idle: true # switch to much higher-scoring node only when active group connections <= idle_max_connections
           upgrade_score_delta: 25
           idle_max_connections: 0
