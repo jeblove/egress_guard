@@ -247,6 +247,25 @@ func (m *MihomoSidecar) SlotProxyURL(slot int) string {
 	return fmt.Sprintf("http://127.0.0.1:%d", m.mixedPort+slot)
 }
 
+func dedupeProxiesByName(proxies []common.Proxy) ([]common.Proxy, []string) {
+	seen := make(map[string]struct{}, len(proxies))
+	uniqueProxies := make([]common.Proxy, 0, len(proxies))
+	proxyNames := make([]string, 0, len(proxies))
+	for _, p := range proxies {
+		name := common.ProxyName(p)
+		if name == "" {
+			continue
+		}
+		if _, exists := seen[name]; exists {
+			continue
+		}
+		seen[name] = struct{}{}
+		uniqueProxies = append(uniqueProxies, p)
+		proxyNames = append(proxyNames, name)
+	}
+	return uniqueProxies, proxyNames
+}
+
 // Start writes the temporary mihomo config, launches the process, and waits for the controller API.
 func (m *MihomoSidecar) Start() error {
 	if _, err := os.Stat(m.binaryPath); err != nil {
@@ -256,12 +275,7 @@ func (m *MihomoSidecar) Start() error {
 		return fmt.Errorf("create mihomo work dir: %w", err)
 	}
 
-	proxyNames := make([]string, 0, len(m.proxies))
-	for _, p := range m.proxies {
-		if name := common.ProxyName(p); name != "" {
-			proxyNames = append(proxyNames, name)
-		}
-	}
+	uniqueProxies, proxyNames := dedupeProxiesByName(m.proxies)
 
 	groups := make([]map[string]any, 0, m.concurrency)
 	listeners := make([]map[string]any, 0, m.concurrency)
@@ -287,7 +301,7 @@ func (m *MihomoSidecar) Start() error {
 		"log-level":           "warning",
 		"ipv6":                false,
 		"external-controller": fmt.Sprintf("127.0.0.1:%d", m.controllerPort),
-		"proxies":             m.proxies,
+		"proxies":             uniqueProxies,
 		"proxy-groups":        groups,
 		"listeners":           listeners,
 	}

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jeblove/egress_guard/internal/common"
 	"github.com/jeblove/egress_guard/internal/config"
 )
 
@@ -163,5 +164,21 @@ func TestProbeViaProxyWithRateLimitAndServices(t *testing.T) {
 	out4 := ProbeViaProxyWithConfig(proxySrv.URL, baseOpts())
 	if out4.Result != "BLOCKED_GEO" || out4.Reason != "endpoint_blocked:google_jetski" || out4.ServiceStatus["google_jetski"] != "BLOCKED" {
 		t.Fatalf("unexpected outcome4: %+v", out4)
+	}
+}
+
+func TestDedupeProxiesByName(t *testing.T) {
+	proxies := []common.Proxy{
+		{"name": "dup-node", "server": "1.1.1.1", "port": 443},
+		{"name": "unique-node", "server": "2.2.2.2", "port": 443},
+		{"name": "dup-node", "server": "3.3.3.3", "port": 443},
+		{"server": "4.4.4.4", "port": 443},
+	}
+	unique, names := dedupeProxiesByName(proxies)
+	if len(unique) != 2 || len(names) != 2 {
+		t.Fatalf("expected 2 unique proxies, got unique=%d names=%d", len(unique), len(names))
+	}
+	if names[0] != "dup-node" || names[1] != "unique-node" {
+		t.Fatalf("unexpected names: %+v", names)
 	}
 }
