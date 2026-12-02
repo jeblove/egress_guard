@@ -37,6 +37,13 @@ type ConnectionInfo struct {
 	Metadata ConnectionMetadata `json:"metadata"`
 }
 
+// RuleInfo represents a routing rule entry from Mihomo GET /rules.
+type RuleInfo struct {
+	Type    string `json:"type"`
+	Payload string `json:"payload"`
+	Proxy   string `json:"proxy"`
+}
+
 // Client abstracts Mihomo REST API operations for production and test usage.
 type Client interface {
 	GetProxy(name string) (*ProxyInfo, error)
@@ -44,6 +51,7 @@ type Client interface {
 	GetConnections() ([]ConnectionInfo, error)
 	CloseConnection(id string) error
 	RefreshProvider(providerName string) error
+	GetRules() ([]RuleInfo, error)
 }
 
 // HTTPClient talks directly to a Mihomo external-controller HTTP endpoint.
@@ -141,4 +149,15 @@ func (c *HTTPClient) CloseConnection(id string) error {
 // RefreshProvider triggers a zero-restart proxy-provider update via Mihomo API.
 func (c *HTTPClient) RefreshProvider(providerName string) error {
 	return c.doJSON(http.MethodPut, "/providers/proxies/"+url.PathEscape(providerName), nil, nil)
+}
+
+// GetRules lists active routing rules from Mihomo GET /rules.
+func (c *HTTPClient) GetRules() ([]RuleInfo, error) {
+	var payload struct {
+		Rules []RuleInfo `json:"rules"`
+	}
+	if err := c.doJSON(http.MethodGet, "/rules", nil, &payload); err != nil {
+		return nil, err
+	}
+	return payload.Rules, nil
 }

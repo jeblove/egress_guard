@@ -248,30 +248,37 @@ func (f FailClosedConfig) EffectiveCloseConnectionsMode() string {
 
 // ControllerGroupConfig configures hot-switching behavior for a single Mihomo policy group.
 type ControllerGroupConfig struct {
-	Name                        string           `yaml:"name"`
-	Profile                     string           `yaml:"profile"`
-	NestedGroupMode             string           `yaml:"nested_group_mode"` // unwrap (default) | ignore
-	OnlySwitchManagedNodes      *bool            `yaml:"only_switch_managed_nodes"`
-	SwitchLatencyThresholdMS    int              `yaml:"switch_latency_threshold_ms"`
-	FailThreshold               int              `yaml:"fail_threshold"`
-	RateLimitFailThreshold      int              `yaml:"rate_limit_fail_threshold"`
-	ConfirmDelaySeconds         float64          `yaml:"confirm_delay_seconds"`
-	CooldownSeconds             int              `yaml:"cooldown_seconds"`
-	StandbyPrecheckMaxAgeSeconds int             `yaml:"standby_precheck_max_age_seconds"`
-	FailClosed                  FailClosedConfig `yaml:"fail_closed"`
+	Name                         string           `yaml:"name"`
+	Profile                      string           `yaml:"profile"`
+	NestedGroupMode              string           `yaml:"nested_group_mode"` // unwrap (default) | ignore
+	OnlySwitchManagedNodes       *bool            `yaml:"only_switch_managed_nodes"`
+	SwitchLatencyThresholdMS     int              `yaml:"switch_latency_threshold_ms"`
+	FailThreshold                int              `yaml:"fail_threshold"`
+	RateLimitFailThreshold       int              `yaml:"rate_limit_fail_threshold"`
+	ConfirmDelaySeconds          float64          `yaml:"confirm_delay_seconds"`
+	CooldownSeconds              int              `yaml:"cooldown_seconds"`
+	StandbyPrecheckMaxAgeSeconds int              `yaml:"standby_precheck_max_age_seconds"`
+	UpgradeOnIdle                bool             `yaml:"upgrade_on_idle"`
+	UpgradeScoreDelta            float64          `yaml:"upgrade_score_delta"`
+	IdleMaxConnections           int              `yaml:"idle_max_connections"`
+	IdleConfirmChecks            int              `yaml:"idle_confirm_checks"`
+	AuditRules                   *bool            `yaml:"audit_rules"`
+	FailClosed                   FailClosedConfig `yaml:"fail_closed"`
 }
 
 // UnmarshalYAML applies defaults to omitted fields while honoring explicit zero values.
 func (g *ControllerGroupConfig) UnmarshalYAML(value *yaml.Node) error {
 	type rawGroup ControllerGroupConfig
 	raw := rawGroup{
-		NestedGroupMode:             "unwrap",
-		SwitchLatencyThresholdMS:    1500,
-		FailThreshold:               2,
-		RateLimitFailThreshold:      1,
-		ConfirmDelaySeconds:         5,
-		CooldownSeconds:             180,
+		NestedGroupMode:              "unwrap",
+		SwitchLatencyThresholdMS:     1500,
+		FailThreshold:                2,
+		RateLimitFailThreshold:       1,
+		ConfirmDelaySeconds:          5,
+		CooldownSeconds:              180,
 		StandbyPrecheckMaxAgeSeconds: 180,
+		UpgradeScoreDelta:            25,
+		IdleConfirmChecks:            2,
 	}
 	if err := value.Decode(&raw); err != nil {
 		return err
@@ -343,6 +350,38 @@ func (g ControllerGroupConfig) EffectiveConfirmDelay() time.Duration {
 		return 0
 	}
 	return time.Duration(g.ConfirmDelaySeconds * float64(time.Second))
+}
+
+// EffectiveUpgradeScoreDelta returns the minimum score advantage required to queue an idle-window upgrade.
+func (g ControllerGroupConfig) EffectiveUpgradeScoreDelta() float64 {
+	if g.UpgradeScoreDelta <= 0 {
+		return 25
+	}
+	return g.UpgradeScoreDelta
+}
+
+// EffectiveIdleMaxConnections returns the maximum active group connections considered idle (default 0).
+func (g ControllerGroupConfig) EffectiveIdleMaxConnections() int {
+	if g.IdleMaxConnections < 0 {
+		return 0
+	}
+	return g.IdleMaxConnections
+}
+
+// EffectiveIdleConfirmChecks returns the consecutive idle checks required before upgrading.
+func (g ControllerGroupConfig) EffectiveIdleConfirmChecks() int {
+	if g.IdleConfirmChecks <= 0 {
+		return 2
+	}
+	return g.IdleConfirmChecks
+}
+
+// AuditRulesEnabled returns whether non-intrusive router rule auditing is enabled (default true).
+func (g ControllerGroupConfig) AuditRulesEnabled() bool {
+	if g.AuditRules == nil {
+		return true
+	}
+	return *g.AuditRules
 }
 
 // ControllerTargetConfig configures a single Mihomo REST controller endpoint and its managed groups.

@@ -19,6 +19,7 @@ func boolPtr(b bool) *bool { return &b }
 type fakeController struct {
 	proxies     map[string]*ProxyInfo
 	connections []ConnectionInfo
+	rules       []RuleInfo
 	selectCalls [][2]string
 	closedIDs   []string
 	refreshed   []string
@@ -60,6 +61,10 @@ func (f *fakeController) CloseConnection(id string) error {
 func (f *fakeController) RefreshProvider(name string) error {
 	f.refreshed = append(f.refreshed, name)
 	return nil
+}
+
+func (f *fakeController) GetRules() ([]RuleInfo, error) {
+	return append([]RuleInfo(nil), f.rules...), nil
 }
 
 func TestHTTPClientAPI(t *testing.T) {
@@ -406,5 +411,155 @@ func TestControllerRejectsCNRegionEvenIfMarkedOK(t *testing.T) {
 	})
 	if err != nil || res.Action != "SWITCH" || res.TargetNode != "[AI专用] 🇺🇸 US-1" {
 		t.Fatalf("expected immediate switch off CN node to US-1, got %+v err=%v", res, err)
+	}
+}
+
+func TestEvaluateGroupIdleUpgrade(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 2, 12, 20, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "sg-shared|1",
+			Name:        "[AI专用] 新加坡共享 01",
+			Status:      "OK",
+			ExitIP:      "50.7.21.90",
+			CFLoc:       "SG",
+			LatencyMS:   950,
+			LastProbeAt: nowStr,
+		},
+		{
+			NodeKey:     "sg-shared|2",
+			Name:        "[AI专用] 新加坡共享 02",
+			Status:      "OK",
+			ExitIP:      "50.7.21.90",
+			CFLoc:       "SG",
+			LatencyMS:   450,
+			LastProbeAt: nowStr,
+		},
+		{
+			NodeKey:     "tw-hinet|1",
+			Name:        "[AI专用]🇨🇳TW01 / 0.5x / Hinet🏠",
+			Status:      "OK",
+			ExitIP:      "111.248.145.155",
+			CFLoc:       "TW",
+			LatencyMS:   260,
+			LastProbeAt: nowStr,
+		},
+	}
+
+	cfg := &config.Config{
+		Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()},
+	}
+	fc := newFakeController()
+	fc.proxies["🤖 AI出口"] = &ProxyInfo{
+		Name: "🤖 AI出口",
+		Type: "Selector",
+		Now:  "[AI专用] 新加坡共享 01",
+		All:  []string{"[AI专用] 新加坡共享 01", "[AI专用] 新加坡共享 02", "[AI专用]🇨🇳TW01 / 0.5x / Hinet🏠"},
+	}
+	// Active AI connection present -> must NOT switch even though Hinet🏠 scores higher.
+	fc.connections = []ConnectionInfo{
+		{ID: "c1", Chains: []string{"[AI专用] 新加坡共享 01", "🤖 AI出口"}},
+	}
+
+	groupCfg := config.ControllerGroupConfig{
+		Name:               "🤖 AI出口",
+		UpgradeOnIdle:      true,
+		UpgradeScoreDelta:  25,
+		IdleMaxConnections: 0,
+		IdleConfirmChecks:  2,
+		CooldownSeconds:    180,
+	}
+
+	resBusy, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  groupCfg,
+		Cfg:    cfg,
+		Store:  store,
+		Client: fc,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil || resBusy.Action != "KEEP" || !strings.HasPrefix(resBusy.Reason, "idle_upgrade_busy:") {
+		t.Fatalf("expected KEEP idle_upgrade_busy when active conn exists, got %+v err=%v", resBusy, err)
+	}
+
+	// Connections drop to 0 -> first idle check waits (1/2).
+	fc.connections = nil
+	resWait, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  groupCfg,
+		Cfg:    cfg,
+		Store:  store,
+		Client: fc,
+		Rows:   rows,
+		Now:    now.Add(1 * time.Minute),
+	})
+	if err != nil || resWait.Action != "KEEP" || !strings.HasPrefix(resWait.Reason, "idle_upgrade_wait:1/2:") {
+		t.Fatalf("expected KEEP idle_upgrade_wait:1/2, got %+v err=%v", resWait, err)
+	}
+
+	// Second consecutive idle check -> upgrades to TW01 Hinet🏠.
+	resUp, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  groupCfg,
+		Cfg:    cfg,
+		Store:  store,
+		Client: fc,
+		Rows:   rows,
+		Now:    now.Add(2 * time.Minute),
+	})
+	if err != nil || resUp.Action != "SWITCH" || resUp.TargetNode != "[AI专用]🇨🇳TW01 / 0.5x / Hinet🏠" || !strings.HasPrefix(resUp.Reason, "idle_upgrade:") {
+		t.Fatalf("expected SWITCH idle_upgrade to TW01 Hinet🏠, got %+v err=%v", resUp, err)
+	}
+}
+
+func TestEvaluateGroupRuleAudit(t *testing.T) {
+	now := time.Date(2026, 12, 2, 12, 20, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "tw|1",
+			Name:        "[AI专用]🇨🇳TW01",
+			Status:      "OK",
+			ExitIP:      "1.1.1.1",
+			CFLoc:       "TW",
+			LatencyMS:   200,
+			LastProbeAt: nowStr,
+		},
+	}
+
+	fc := newFakeController()
+	fc.proxies["🤖 AI出口"] = &ProxyInfo{
+		Name: "🤖 AI出口",
+		Type: "Selector",
+		Now:  "[AI专用]🇨🇳TW01",
+		All:  []string{"[AI专用]🇨🇳TW01"},
+	}
+	fc.rules = []RuleInfo{
+		{Type: "DomainSuffix", Payload: "claude.ai", Proxy: "DIRECT"},
+		{Type: "RuleSet", Payload: "google-gemini", Proxy: "🤖 AI出口"},
+	}
+
+	res, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  config.ControllerGroupConfig{Name: "🤖 AI出口"},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("evaluate group: %v", err)
+	}
+	if len(res.AuditWarnings) < 2 {
+		t.Fatalf("expected leak risk + missing claude rule warnings, got %+v", res.AuditWarnings)
 	}
 }

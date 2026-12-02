@@ -250,6 +250,57 @@ func chainsContain(chains []string, name string) bool {
 	return false
 }
 
+func countGroupConnections(client Client, groupName string) (int, error) {
+	conns, err := client.GetConnections()
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, conn := range conns {
+		if chainsContain(conn.Chains, groupName) {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func isCriticalAIDomainPayload(payload string) bool {
+	p := strings.ToLower(strings.TrimSpace(payload))
+	for _, kw := range []string{"claude.ai", "anthropic.com", "anthropic", "openai.com", "chatgpt.com", "gemini.google.com", "jetski-webchannel.googleapis.com"} {
+		if p == kw || strings.HasSuffix(p, "."+kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func auditGroupRules(client Client, groupName string) []string {
+	rules, err := client.GetRules()
+	if err != nil || len(rules) == 0 {
+		return nil
+	}
+	var warnings []string
+	hasGroupRules := false
+	hasClaudeRule := false
+	for _, r := range rules {
+		if r.Proxy == groupName {
+			hasGroupRules = true
+			low := strings.ToLower(r.Payload)
+			if strings.Contains(low, "anthropic") || strings.Contains(low, "claude") {
+				hasClaudeRule = true
+			}
+			continue
+		}
+		if strings.EqualFold(r.Proxy, "DIRECT") && !hasGroupRules && isCriticalAIDomainPayload(r.Payload) {
+			warnings = append(warnings, fmt.Sprintf("rule leak risk on %q: %s %s -> DIRECT precedes group rules", groupName, r.Type, r.Payload))
+		}
+	}
+	if hasGroupRules && !hasClaudeRule {
+		warnings = append(warnings, fmt.Sprintf("no claude/anthropic rule targeting %q detected", groupName))
+	}
+	return warnings
+}
+
 func closeGroupConnections(client Client, groupName, directChild, effectiveNow string) int {
 	conns, err := client.GetConnections()
 	if err != nil {
@@ -315,6 +366,10 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 				}
 			}
 		}
+	}
+
+	if params.Group.AuditRulesEnabled() {
+		res.AuditWarnings = append(res.AuditWarnings, auditGroupRules(params.Client, params.Group.Name)...)
 	}
 
 	lookup := buildNodeLookup(params.Rows, poolTag)
@@ -474,7 +529,52 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		return params.Store.SaveGroupState(next)
 	}
 
-	// Healthy current node -> keep untouched (zero-disconnect stickiness).
+	cooldownRemaining := func() int {
+		if gs == nil || gs.LastSwitchAt == "" {
+			return 0
+		}
+		lastSwitch, parseErr := time.ParseInLocation(common.TimeLayout, gs.LastSwitchAt, common.UTC8)
+		if parseErr != nil {
+			return 0
+		}
+		cooldown := time.Duration(params.Group.EffectiveCooldownSeconds()) * time.Second
+		elapsed := now.Sub(lastSwitch)
+		if elapsed >= 0 && elapsed < cooldown {
+			return int((cooldown - elapsed).Seconds())
+		}
+		return 0
+	}
+
+	pickStandby := func(curHealthy bool) (*StandbyCandidate, *state.NodeRow, *selector.ScoredNode) {
+		maxPrecheckAge := params.Group.EffectivePrecheckMaxAgeSeconds()
+		for i := range standby {
+			cand := standby[i]
+			row := lookup.byKey[cand.NodeKey]
+			var candScored *selector.ScoredNode
+			if params.ReprobeFn != nil && !params.DryRun && isProbeStale(row, now, maxPrecheckAge) {
+				fresh, probeErr := params.ReprobeFn(cand.NodeKey)
+				if probeErr != nil {
+					continue
+				}
+				lookup.byKey[fresh.NodeKey] = fresh
+				row = fresh
+				candRanked := rankWithCurrent(currentRow, hasCurrentRow, curHealthy)
+				candScored = findScored(candRanked, fresh.NodeKey)
+				ok, _, _ := assessHealth(fresh, true, candScored, params.Group)
+				if !ok {
+					continue
+				}
+			} else {
+				candScored = findScored(ranked, cand.NodeKey)
+			}
+			rowCopy := row
+			candCopy := cand
+			return &candCopy, &rowCopy, candScored
+		}
+		return nil, nil, nil
+	}
+
+	// Healthy current node -> keep untouched unless idle-window upgrade triggers.
 	if healthy {
 		nextGS := state.GroupState{}
 		if gs != nil {
@@ -483,6 +583,91 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		nextGS.ActiveNode = effectiveNow
 		nextGS.ActiveFailStreak = 0
 		nextGS.FailClosedActive = 0
+
+		deltaThreshold := params.Group.EffectiveUpgradeScoreDelta()
+		if params.Group.UpgradeOnIdle && currentScored != nil && len(standby) > 0 {
+			delta := standby[0].Score - currentScored.Score
+			if delta >= deltaThreshold {
+				if rem := cooldownRemaining(); rem > 0 {
+					nextGS.IdleUpgradeStreak = 0
+					if err := saveState(nextGS); err != nil {
+						return res, err
+					}
+					res.Action = "KEEP"
+					res.Reason = fmt.Sprintf("idle_upgrade_cooldown:%ds_remaining(delta=%.1f)", rem, delta)
+					return res, nil
+				}
+
+				activeConns, connErr := countGroupConnections(params.Client, params.Group.Name)
+				maxConns := params.Group.EffectiveIdleMaxConnections()
+				if connErr == nil && activeConns <= maxConns {
+					prevIdle := 0
+					if gs != nil && gs.ActiveNode == effectiveNow {
+						prevIdle = gs.IdleUpgradeStreak
+					}
+					idleStreak := prevIdle + 1
+					neededIdle := params.Group.EffectiveIdleConfirmChecks()
+					if idleStreak >= neededIdle {
+						chosen, chosenRow, chosenScored := pickStandby(true)
+						actualDelta := delta
+						if chosenScored != nil {
+							actualDelta = chosenScored.Score - currentScored.Score
+						}
+						if chosen != nil && actualDelta >= deltaThreshold {
+							upReason := fmt.Sprintf("idle_upgrade:delta=%.1f,conns=%d", actualDelta, activeConns)
+							res.TargetNode = chosen.RouterName
+							res.TargetNodeRow = chosenRow
+							res.TargetScored = chosenScored
+							res.Reason = upReason
+							if params.DryRun {
+								res.Action = "WOULD_SWITCH"
+								return res, nil
+							}
+							if err := params.Client.SelectProxy(params.Group.Name, chosen.RouterName); err != nil {
+								return res, err
+							}
+							upgradeGS := state.GroupState{
+								ActiveNode:        chosen.RouterName,
+								ActiveFailStreak:  0,
+								IdleUpgradeStreak: 0,
+								LastSwitchAt:      nowStr,
+								LastSwitchFrom:    effectiveNow,
+								LastSwitchTo:      chosen.RouterName,
+								LastSwitchReason:  upReason,
+								FailClosedActive:  0,
+							}
+							if err := saveState(upgradeGS); err != nil {
+								return res, err
+							}
+							res.Action = "SWITCH"
+							return res, nil
+						}
+					} else {
+						nextGS.IdleUpgradeStreak = idleStreak
+						if err := saveState(nextGS); err != nil {
+							return res, err
+						}
+						res.Action = "KEEP"
+						res.Reason = fmt.Sprintf("idle_upgrade_wait:%d/%d:delta=%.1f,conns=%d", idleStreak, neededIdle, delta, activeConns)
+						return res, nil
+					}
+				} else {
+					nextGS.IdleUpgradeStreak = 0
+					if err := saveState(nextGS); err != nil {
+						return res, err
+					}
+					res.Action = "KEEP"
+					if connErr != nil {
+						res.Reason = fmt.Sprintf("idle_upgrade_conn_err:delta=%.1f", delta)
+					} else {
+						res.Reason = fmt.Sprintf("idle_upgrade_busy:delta=%.1f,conns=%d", delta, activeConns)
+					}
+					return res, nil
+				}
+			}
+		}
+
+		nextGS.IdleUpgradeStreak = 0
 		if err := saveState(nextGS); err != nil {
 			return res, err
 		}
@@ -566,53 +751,16 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 	}
 
 	// Cooldown guard for non-hard / non-recovery failures.
-	if severity != "hard" && severity != "fail_closed" && gs != nil && gs.LastSwitchAt != "" {
-		if lastSwitch, parseErr := time.ParseInLocation(common.TimeLayout, gs.LastSwitchAt, common.UTC8); parseErr == nil {
-			cooldown := time.Duration(params.Group.EffectiveCooldownSeconds()) * time.Second
-			elapsed := now.Sub(lastSwitch)
-			if elapsed >= 0 && elapsed < cooldown {
-				rem := int((cooldown - elapsed).Seconds())
-				res.Action = "KEEP"
-				res.Reason = fmt.Sprintf("cooldown_active:%ds_remaining(%s)", rem, reason)
-				return res, nil
-			}
+	if severity != "hard" && severity != "fail_closed" {
+		if rem := cooldownRemaining(); rem > 0 {
+			res.Action = "KEEP"
+			res.Reason = fmt.Sprintf("cooldown_active:%ds_remaining(%s)", rem, reason)
+			return res, nil
 		}
 	}
 
 	// Pick best valid standby candidate, running optional precheck if probe data is stale.
-	var chosen *StandbyCandidate
-	var chosenRow *state.NodeRow
-	var chosenScored *selector.ScoredNode
-	maxPrecheckAge := params.Group.EffectivePrecheckMaxAgeSeconds()
-
-	for i := range standby {
-		cand := standby[i]
-		row := lookup.byKey[cand.NodeKey]
-		if params.ReprobeFn != nil && !params.DryRun && isProbeStale(row, now, maxPrecheckAge) {
-			fresh, probeErr := params.ReprobeFn(cand.NodeKey)
-			if probeErr != nil {
-				continue
-			}
-			lookup.byKey[fresh.NodeKey] = fresh
-			row = fresh
-			candRanked := rankWithCurrent(currentRow, hasCurrentRow, false)
-			candScored := findScored(candRanked, fresh.NodeKey)
-			ok, _, _ := assessHealth(fresh, true, candScored, params.Group)
-			if !ok {
-				continue
-			}
-			if candScored != nil {
-				chosenScored = candScored
-			}
-		} else {
-			chosenScored = findScored(ranked, cand.NodeKey)
-		}
-		rowCopy := row
-		chosenRow = &rowCopy
-		candCopy := cand
-		chosen = &candCopy
-		break
-	}
+	chosen, chosenRow, chosenScored := pickStandby(false)
 
 	if chosen != nil {
 		if isRejectNow {

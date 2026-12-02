@@ -153,6 +153,11 @@ controller:
           confirm_delay_seconds: 5
           cooldown_seconds: 180
           standby_precheck_max_age_seconds: 180
+          upgrade_on_idle: true # switch to much higher-scoring node only when active group connections <= idle_max_connections
+          upgrade_score_delta: 25
+          idle_max_connections: 0
+          idle_confirm_checks: 2
+          audit_rules: true
           fail_closed:
             enabled: false # strict anti-leakage mode: switch to REJECT-DROP when no compliant node is healthy
             reject_proxy: REJECT-DROP

@@ -74,16 +74,17 @@ type NodeRow struct {
 
 // GroupState persists switching hysteresis and fail-closed state per router target and group.
 type GroupState struct {
-	TargetName       string
-	GroupName        string
-	ActiveNode       string
-	ActiveFailStreak int
-	LastSwitchAt     string
-	LastSwitchFrom   string
-	LastSwitchTo     string
-	LastSwitchReason string
-	FailClosedActive int
-	UpdatedAt        string
+	TargetName        string
+	GroupName         string
+	ActiveNode        string
+	ActiveFailStreak  int
+	IdleUpgradeStreak int
+	LastSwitchAt      string
+	LastSwitchFrom    string
+	LastSwitchTo      string
+	LastSwitchReason  string
+	FailClosedActive  int
+	UpdatedAt         string
 }
 
 // NodeScoreUpdate represents a batch update of computed score and discovery pool membership.
@@ -178,6 +179,7 @@ CREATE TABLE IF NOT EXISTS group_states (
     group_name TEXT NOT NULL,
     active_node TEXT NOT NULL DEFAULT '',
     active_fail_streak INTEGER NOT NULL DEFAULT 0,
+    idle_upgrade_streak INTEGER NOT NULL DEFAULT 0,
     last_switch_at TEXT NOT NULL DEFAULT '',
     last_switch_from TEXT NOT NULL DEFAULT '',
     last_switch_to TEXT NOT NULL DEFAULT '',
@@ -224,7 +226,10 @@ CREATE INDEX IF NOT EXISTS idx_probe_logs_key ON probe_logs(node_key);
 	if err := s.ensureColumn("probe_logs", "latency_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return s.ensureColumn("probe_logs", "target_latency_ms", "INTEGER NOT NULL DEFAULT 0")
+	if err := s.ensureColumn("probe_logs", "target_latency_ms", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return err
+	}
+	return s.ensureColumn("group_states", "idle_upgrade_streak", "INTEGER NOT NULL DEFAULT 0")
 }
 
 func (s *Store) ensureColumn(table, column, colDef string) error {
@@ -720,7 +725,7 @@ func (s *Store) GetGroupState(targetName, groupName string) (*GroupState, error)
 	defer s.mu.Unlock()
 
 	const q = `
-SELECT target_name, group_name, active_node, active_fail_streak,
+SELECT target_name, group_name, active_node, active_fail_streak, idle_upgrade_streak,
        last_switch_at, last_switch_from, last_switch_to, last_switch_reason,
        fail_closed_active, updated_at
 FROM group_states
@@ -729,7 +734,7 @@ WHERE target_name = ? AND group_name = ?
 	row := s.db.QueryRow(q, targetName, groupName)
 	var gs GroupState
 	err := row.Scan(
-		&gs.TargetName, &gs.GroupName, &gs.ActiveNode, &gs.ActiveFailStreak,
+		&gs.TargetName, &gs.GroupName, &gs.ActiveNode, &gs.ActiveFailStreak, &gs.IdleUpgradeStreak,
 		&gs.LastSwitchAt, &gs.LastSwitchFrom, &gs.LastSwitchTo, &gs.LastSwitchReason,
 		&gs.FailClosedActive, &gs.UpdatedAt,
 	)
@@ -752,14 +757,15 @@ func (s *Store) SaveGroupState(gs GroupState) error {
 	}
 	const q = `
 INSERT INTO group_states (
-    target_name, group_name, active_node, active_fail_streak,
+    target_name, group_name, active_node, active_fail_streak, idle_upgrade_streak,
     last_switch_at, last_switch_from, last_switch_to, last_switch_reason,
     fail_closed_active, updated_at
 )
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(target_name, group_name) DO UPDATE SET
     active_node = excluded.active_node,
     active_fail_streak = excluded.active_fail_streak,
+    idle_upgrade_streak = excluded.idle_upgrade_streak,
     last_switch_at = excluded.last_switch_at,
     last_switch_from = excluded.last_switch_from,
     last_switch_to = excluded.last_switch_to,
@@ -769,7 +775,7 @@ ON CONFLICT(target_name, group_name) DO UPDATE SET
 `
 	if _, err := s.db.Exec(
 		q,
-		gs.TargetName, gs.GroupName, gs.ActiveNode, gs.ActiveFailStreak,
+		gs.TargetName, gs.GroupName, gs.ActiveNode, gs.ActiveFailStreak, gs.IdleUpgradeStreak,
 		gs.LastSwitchAt, gs.LastSwitchFrom, gs.LastSwitchTo, gs.LastSwitchReason,
 		gs.FailClosedActive, gs.UpdatedAt,
 	); err != nil {

@@ -227,6 +227,10 @@ func (m *mockController) GetProxy(name string) (*controller.ProxyInfo, error) {
 	return &cp, nil
 }
 
+func (m *mockController) GetRules() ([]controller.RuleInfo, error) {
+	return nil, nil
+}
+
 func (m *mockController) SelectProxy(groupName, proxyName string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
