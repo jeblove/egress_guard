@@ -1207,7 +1207,7 @@ func PrintStatus(cfg *config.Config) error {
 		}
 		ip := firstNonEmpty(r.ExitIP, "-")
 		loc := firstNonEmpty(selector.RegionForRow(r), "-")
-		ipType := common.ClassifyIPType(r.Name, resRe, natRe)
+		ipType := selector.EffectiveIPType(r, resRe, natRe)
 		poolMark := " "
 		if r.InPool != 0 {
 			poolMark = "P"

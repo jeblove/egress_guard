@@ -98,6 +98,17 @@ type ScoreOptions struct {
 	Now                      time.Time
 }
 
+// EffectiveIPType resolves the node's IP class, preferring verified ASN intelligence over name patterns.
+func EffectiveIPType(row state.NodeRow, resRe, natRe *regexp.Regexp) string {
+	switch strings.ToLower(strings.TrimSpace(row.IPType)) {
+	case "datacenter":
+		return "datacenter"
+	case "residential":
+		return "residential"
+	}
+	return common.ClassifyIPType(row.Name, resRe, natRe)
+}
+
 // RegionForRow resolves a node's region code, preferring observed cf_loc over name inference.
 func RegionForRow(row state.NodeRow) string {
 	if loc := strings.ToUpper(strings.TrimSpace(row.CFLoc)); loc != "" {
@@ -286,7 +297,7 @@ func RankNodes(rows []state.NodeRow, opts ScoreOptions) []ScoredNode {
 	scored := make([]ScoredNode, 0, len(rows))
 	for _, r := range rows {
 		region := RegionForRow(r)
-		ipType := common.ClassifyIPType(r.Name, resRe, natRe)
+		ipType := EffectiveIPType(r, resRe, natRe)
 		eligible, regionDisallowed, ineligReason := checkEligibility(r, region, ipType, blocked, opts.Profile)
 		tier := assignTier(r, eligible, regionDisallowed)
 		effLat := effectiveLatency(r)

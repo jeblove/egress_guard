@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,5 +181,118 @@ func TestDedupeProxiesByName(t *testing.T) {
 	}
 	if names[0] != "dup-node" || names[1] != "unique-node" {
 		t.Fatalf("unexpected names: %+v", names)
+	}
+}
+
+func TestProbeClaudeWebAndAPIMerge(t *testing.T) {
+	var apiStatus int
+	var webStatus int
+	var webCFMitigated string
+	var webBody string
+
+	proxySrv := newTestForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cf":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "ip=66.1.2.3\nloc=US\n")
+		case "/claude-api":
+			w.WriteHeader(apiStatus)
+			_, _ = fmt.Fprint(w, `{"type":"error"}`)
+		case "/claude-web":
+			if webCFMitigated != "" {
+				w.Header().Set("cf-mitigated", webCFMitigated)
+			}
+			w.WriteHeader(webStatus)
+			_, _ = fmt.Fprint(w, webBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	opts := ProbeOptions{
+		Timeout:        3 * time.Second,
+		BlockedRegions: map[string]struct{}{"CN": {}, "HK": {}},
+		CheckGemini:    false,
+		CheckClaude:    true,
+		CFTraceURL:     "http://proxy.test/cf",
+		ClaudeURL:      "http://proxy.test/claude-api",
+		ClaudeWebURL:   "http://proxy.test/claude-web",
+	}
+
+	// 1. API OK + Web OK -> claude OK
+	apiStatus = http.StatusMethodNotAllowed
+	webStatus = http.StatusOK
+	webCFMitigated = ""
+	webBody = `<html><title>Claude</title></html>`
+	outOK := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if outOK.Result != "OK" || outOK.ServiceStatus["claude_api"] != "OK" || outOK.ServiceStatus["claude_web"] != "OK" || outOK.ServiceStatus["claude"] != "OK" {
+		t.Fatalf("expected claude API+Web OK, got %+v", outOK)
+	}
+
+	// 2. API OK + Web Cloudflare challenge -> claude CHALLENGE (not BLOCKED_GEO)
+	webStatus = http.StatusForbidden
+	webCFMitigated = "challenge"
+	webBody = `<title>Just a moment...</title>`
+	outChal := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if outChal.Result != "OK" || outChal.ServiceStatus["claude_api"] != "OK" || outChal.ServiceStatus["claude_web"] != "CHALLENGE" || outChal.ServiceStatus["claude"] != "CHALLENGE" {
+		t.Fatalf("expected claude CHALLENGE without false BLOCKED_GEO, got %+v", outChal)
+	}
+
+	// 3. API OK + Web geo-blocked -> BLOCKED_GEO
+	webStatus = http.StatusForbidden
+	webCFMitigated = ""
+	webBody = `Claude is not available in your country`
+	outBlk := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if outBlk.Result != "BLOCKED_GEO" || outBlk.ServiceStatus["claude_web"] != "BLOCKED" || outBlk.ServiceStatus["claude"] != "BLOCKED" {
+		t.Fatalf("expected claude geo BLOCKED_GEO, got %+v", outBlk)
+	}
+}
+
+func TestProbeIPIntelAndCache(t *testing.T) {
+	var cfIP string
+	var intelCalls int
+	var intelBody string
+
+	proxySrv := newTestForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/cf":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprintf(w, "ip=%s\nloc=US\n", cfIP)
+		case strings.HasPrefix(r.URL.Path, "/intel/"):
+			intelCalls++
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, intelBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	opts := ProbeOptions{
+		Timeout:        3 * time.Second,
+		BlockedRegions: map[string]struct{}{"CN": {}},
+		CheckGemini:    false,
+		CheckIPIntel:   true,
+		CFTraceURL:     "http://proxy.test/cf",
+		IPIntelURL:     "http://proxy.test/intel/%s",
+	}
+
+	// 1. Datacenter ASN detected (DigitalOcean) + cached on second call
+	cfIP = "159.89.1.10"
+	intelBody = `{"success":true,"connection":{"isp":"DigitalOcean, LLC","org":"DigitalOcean","type":"hosting"}}`
+	out1 := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if out1.Result != "OK" || out1.ObservedIPType != "datacenter" {
+		t.Fatalf("expected datacenter ObservedIPType, got %+v", out1)
+	}
+	out1Cached := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if out1Cached.ObservedIPType != "datacenter" || intelCalls != 1 {
+		t.Fatalf("expected cached IP intel (calls=%d), got %+v", intelCalls, out1Cached)
+	}
+
+	// 2. Residential ISP detected (AT&T)
+	cfIP = "99.10.20.30"
+	intelBody = `{"success":true,"connection":{"isp":"AT&T Services, Inc.","org":"AT&T","type":"isp"}}`
+	out2 := ProbeViaProxyWithConfig(proxySrv.URL, opts)
+	if out2.Result != "OK" || out2.ObservedIPType != "residential" {
+		t.Fatalf("expected residential ObservedIPType, got %+v", out2)
 	}
 }

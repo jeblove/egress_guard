@@ -80,6 +80,11 @@ probe:
     gemini: true
     openai: false
     claude: false
+  # Optional real ASN/ISP verification (prevents datacenter IPs spoofed with "🏠/住宅" names from passing require_residential)
+  ip_intel:
+    enabled: false
+    url: https://ipwho.is/%s
+    timeout_seconds: 5
   # Custom lightweight HTTP endpoint checks for 429/503 rate-limit detection
   endpoint_checks:
     - name: google_jetski
@@ -118,6 +123,10 @@ ranking:
       soft_latency_ms: 1000
       require_residential: false
     claude:
+      # Probes both api.anthropic.com (claude_api) and claude.ai (claude_web, detects Cloudflare challenge/geo-block).
+      # For strict anti-ban protection: enable probe.services.claude=true, set required_services: ["claude"],
+      # lock allowed_regions (e.g. ["US"]), set require_residential: true, fail_closed.enabled: true,
+      # and set upgrade_on_idle: false on the Claude controller group to avoid idle IP rotation.
       # required_services: ["claude"]
       # excluded_regions: ["SG"]           # extra per-profile region blacklist (CN/HK/MO/RU... already blocked globally)
       # allowed_regions: ["US", "JP", "TW"] # optional strict region whitelist

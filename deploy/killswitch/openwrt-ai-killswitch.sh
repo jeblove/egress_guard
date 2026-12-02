@@ -13,15 +13,35 @@
 #
 # Usage:
 #   ./openwrt-ai-killswitch.sh enable
+#   ./openwrt-ai-killswitch.sh refresh
 #   ./openwrt-ai-killswitch.sh disable
 #   ./openwrt-ai-killswitch.sh status
 
 set -eu
 
 TABLE_NAME="egress_guard_killswitch"
-WAN_IFACE="${WAN_IFACE:-$(uci -q get network.wan.device || uci -q get network.wan.ifname || echo 'pppoe-wan')}"
+detect_egress_iface() {
+    if [ -n "${WAN_IFACE:-}" ]; then
+        echo "${WAN_IFACE}"
+        return
+    fi
+    iface="$(uci -q get network.wan.device 2>/dev/null || uci -q get network.wan.ifname 2>/dev/null || true)"
+    if [ -n "${iface}" ]; then
+        echo "${iface}"
+        return
+    fi
+    # Single-arm bypass router (旁路由): detect interface of default IPv4 route (e.g. br-lan / eth0).
+    iface="$(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i=="dev") {print $(i+1); exit}}' || true)"
+    if [ -n "${iface}" ]; then
+        echo "${iface}"
+        return
+    fi
+    echo "br-lan"
+}
+WAN_IFACE="$(detect_egress_iface)"
+DNS_RESOLVER="${DNS_RESOLVER:-127.0.0.1}"
 DNSMASQ_CONF="/tmp/dnsmasq.d/99-egress-guard-killswitch.conf"
-AI_DOMAINS="claude.ai anthropic.com api.anthropic.com console.anthropic.com openai.com chatgpt.com api.openai.com gemini.google.com generativelanguage.googleapis.com"
+AI_DOMAINS="claude.ai claude.com claudeusercontent.com clau.de claudemcpclient.com claudemcpcontent.com anthropic.com api.anthropic.com console.anthropic.com openai.com chatgpt.com api.openai.com gemini.google.com generativelanguage.googleapis.com"
 
 require_nft() {
     if ! command -v nft >/dev/null 2>&1; then
@@ -58,7 +78,32 @@ enable_killswitch() {
         fi
     fi
 
-    echo "Kill-switch enabled on table inet ${TABLE_NAME} (wan_iface=${WAN_IFACE})."
+    refresh_ips
+    echo "Kill-switch enabled on table inet ${TABLE_NAME} (egress_iface=${WAN_IFACE})."
+}
+
+# Populates nftables sets directly via DNS lookup (works even when PC DNS points to AdGuardHome and bypasses dnsmasq).
+refresh_ips() {
+    require_nft
+    nft list table inet "${TABLE_NAME}" >/dev/null 2>&1 || return 0
+
+    for domain in ${AI_DOMAINS}; do
+        if command -v nslookup >/dev/null 2>&1; then
+            nslookup "${domain}" "${DNS_RESOLVER}" 2>/dev/null | awk '/^Address( 1)?:/ {print $NF}' | while read -r addr; do
+                case "${addr}" in
+                    127.*|198.18.*|198.19.*|0.0.0.0|::|::1)
+                        # Skip loopback and Clash Fake-IP range (198.18.0.0/15)
+                        ;;
+                    *.*.*.*)
+                        nft add element inet "${TABLE_NAME}" ai_block_v4 "{ ${addr} }" >/dev/null 2>&1 || true
+                        ;;
+                    *:*)
+                        nft add element inet "${TABLE_NAME}" ai_block_v6 "{ ${addr} }" >/dev/null 2>&1 || true
+                        ;;
+                esac
+            done
+        fi
+    done
 }
 
 disable_killswitch() {
@@ -88,6 +133,10 @@ case "${1:-status}" in
     enable)
         enable_killswitch
         ;;
+    refresh)
+        refresh_ips
+        echo "Kill-switch IPs refreshed on table inet ${TABLE_NAME}."
+        ;;
     disable)
         disable_killswitch
         ;;
@@ -95,7 +144,7 @@ case "${1:-status}" in
         status_killswitch
         ;;
     *)
-        echo "Usage: $0 {enable|disable|status}" >&2
+        echo "Usage: $0 {enable|refresh|disable|status}" >&2
         exit 2
         ;;
 esac

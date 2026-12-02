@@ -115,6 +115,13 @@ type ProbeServicesConfig struct {
 	Claude *bool `yaml:"claude"` // default false
 }
 
+// IPIntelConfig configures optional ASN/ISP verification for real exit IPs.
+type IPIntelConfig struct {
+	Enabled        bool    `yaml:"enabled"`         // default false
+	URL            string  `yaml:"url"`             // default https://ipwho.is/%s
+	TimeoutSeconds float64 `yaml:"timeout_seconds"` // default 5
+}
+
 // EndpointCheckConfig defines an extra HTTP endpoint check for rate limits or blocks.
 type EndpointCheckConfig struct {
 	Name              string   `yaml:"name"`
@@ -168,6 +175,7 @@ type ProbeConfig struct {
 	MaxLatencyMS             int                   `yaml:"max_latency_ms"`
 	BlockedRegions           []string              `yaml:"blocked_regions"`
 	Services                 ProbeServicesConfig   `yaml:"services"`
+	IPIntel                  IPIntelConfig         `yaml:"ip_intel"`
 	EndpointChecks           []EndpointCheckConfig `yaml:"endpoint_checks"`
 }
 
@@ -690,6 +698,27 @@ func (c *Config) CheckClaudeEnabled() bool {
 		return false
 	}
 	return *c.Probe.Services.Claude
+}
+
+// CheckIPIntelEnabled returns whether optional ASN/ISP verification is enabled (default false).
+func (c *Config) CheckIPIntelEnabled() bool {
+	return c != nil && c.Probe.IPIntel.Enabled
+}
+
+// EffectiveIPIntelURL returns the configured IP intelligence lookup template URL.
+func (c *Config) EffectiveIPIntelURL() string {
+	if c != nil && strings.TrimSpace(c.Probe.IPIntel.URL) != "" {
+		return strings.TrimSpace(c.Probe.IPIntel.URL)
+	}
+	return "https://ipwho.is/%s"
+}
+
+// EffectiveIPIntelTimeout returns the timeout for IP intelligence lookups.
+func (c *Config) EffectiveIPIntelTimeout() time.Duration {
+	if c != nil && c.Probe.IPIntel.TimeoutSeconds > 0 {
+		return time.Duration(c.Probe.IPIntel.TimeoutSeconds * float64(time.Second))
+	}
+	return 5 * time.Second
 }
 
 // EffectiveBlockedRegions returns configured blocked regions, falling back to DefaultBlockedRegionsSet when omitted.

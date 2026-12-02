@@ -8,7 +8,7 @@
 
 | 场景 | 适用人群 | 数据流向 |
 |---|---|---|
-| **方案 A：Sub-Store + OpenClash（推荐）** | 已部署 Sub-Store（Docker / Unraid / VPS）与 OpenClash | 上游订阅 → Sub-Store Collection（自动注入 Script Operator）→ OpenClash `proxy-provider` |
+| **方案 A：Sub-Store + OpenClash（推荐）** | 已部署 Sub-Store（Docker / NAS / VPS）与 OpenClash | 上游订阅 → Sub-Store Collection（自动注入 Script Operator）→ OpenClash `proxy-provider` |
 | **方案 B：无 Sub-Store 纯本地/URL 模式** | 仅使用 OpenClash / Mihomo，不想额外维护 Sub-Store | 上游订阅 URL/本地文件 → `egress-guard` 探测排序并导出 `output_provider` YAML → OpenClash 本地 `file` provider |
 
 ---

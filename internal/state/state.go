@@ -25,6 +25,7 @@ type ProbeOutcome struct {
 	TargetLatencyMS int
 	ServiceStatus   map[string]string
 	RateLimitReason string
+	ObservedIPType  string // optional ASN-verified type: residential | datacenter | ""
 }
 
 // TransitionResult summarizes the state machine outcome after recording a probe.
@@ -70,6 +71,7 @@ type NodeRow struct {
 	ServiceStatus          string
 	QualityScore           float64
 	InPool                 int
+	IPType                 string
 }
 
 // GroupState persists switching hysteresis and fail-closed state per router target and group.
@@ -159,7 +161,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     exclude_reason TEXT NOT NULL DEFAULT '',
     service_status TEXT NOT NULL DEFAULT '',
     quality_score REAL NOT NULL DEFAULT 0,
-    in_pool INTEGER NOT NULL DEFAULT 0
+    in_pool INTEGER NOT NULL DEFAULT 0,
+    ip_type TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS probe_logs (
@@ -219,6 +222,7 @@ CREATE INDEX IF NOT EXISTS idx_probe_logs_key ON probe_logs(node_key);
 		{"service_status", "TEXT NOT NULL DEFAULT ''"},
 		{"quality_score", "REAL NOT NULL DEFAULT 0"},
 		{"in_pool", "INTEGER NOT NULL DEFAULT 0"},
+		{"ip_type", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range nodeCols {
 		if err := s.ensureColumn("nodes", col.name, col.def); err != nil {
@@ -272,7 +276,7 @@ consecutive_blocked, consecutive_ok, last_probe_at, last_blocked_at,
 blocked_reason, excluded, latency_ms, consecutive_high_latency,
 consecutive_temp_error, consecutive_rate_limited, last_rate_limited_at,
 rate_limit_reason, target_latency_ms, exclude_reason, service_status,
-quality_score, in_pool`
+quality_score, in_pool, ip_type`
 
 func scanNodeRow(scanner interface{ Scan(...any) error }, n *NodeRow) error {
 	return scanner.Scan(
@@ -282,7 +286,7 @@ func scanNodeRow(scanner interface{ Scan(...any) error }, n *NodeRow) error {
 		&n.LatencyMS, &n.ConsecutiveHighLatency,
 		&n.ConsecutiveTempError, &n.ConsecutiveRateLimited, &n.LastRateLimitedAt,
 		&n.RateLimitReason, &n.TargetLatencyMS, &n.ExcludeReason, &n.ServiceStatus,
-		&n.QualityScore, &n.InPool,
+		&n.QualityScore, &n.InPool, &n.IPType,
 	)
 }
 
@@ -656,6 +660,9 @@ func (s *Store) RecordProbeWithOpts(proxy common.Proxy, outcome ProbeOutcome, op
 		outcome.LatencyMS, outcome.TargetLatencyMS, newSvcJSON, key,
 	); err != nil {
 		return TransitionResult{}, fmt.Errorf("update OK node %s: %w", key, err)
+	}
+	if outcome.ObservedIPType != "" || ipChanged {
+		_, _ = s.db.Exec(`UPDATE nodes SET ip_type = ? WHERE node_key = ?`, outcome.ObservedIPType, key)
 	}
 
 	if restored {

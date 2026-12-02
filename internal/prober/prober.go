@@ -34,6 +34,7 @@ const (
 	googleWebURL = "https://www.google.com/"
 	openAIAPIURL = "https://api.openai.com/v1/models"
 	claudeAPIURL = "https://api.anthropic.com/v1/messages"
+	claudeWebURL = "https://claude.ai"
 )
 
 // ProbeOptions controls which checks and thresholds are executed for a single proxy probe.
@@ -43,15 +44,19 @@ type ProbeOptions struct {
 	CheckGemini    bool
 	CheckOpenAI    bool
 	CheckClaude    bool
+	CheckIPIntel   bool
 	EndpointChecks []config.EndpointCheckConfig
 
 	// Optional endpoint URL overrides (primarily for testing).
-	CFTraceURL   string
-	GeminiAPIURL string
-	GeminiWebURL string
-	GoogleWebURL string
-	OpenAIURL    string
-	ClaudeURL    string
+	CFTraceURL     string
+	GeminiAPIURL   string
+	GeminiWebURL   string
+	GoogleWebURL   string
+	OpenAIURL      string
+	ClaudeURL      string
+	ClaudeWebURL   string
+	IPIntelURL     string
+	IPIntelTimeout time.Duration
 }
 
 // ProbeOptionsFromConfig builds ProbeOptions from application configuration.
@@ -69,6 +74,9 @@ func ProbeOptionsFromConfig(cfg *config.Config, timeout time.Duration, blockedRe
 		CheckGemini:    cfg.CheckGeminiEnabled(),
 		CheckOpenAI:    cfg.CheckOpenAIEnabled(),
 		CheckClaude:    cfg.CheckClaudeEnabled(),
+		CheckIPIntel:   cfg.CheckIPIntelEnabled(),
+		IPIntelURL:     cfg.EffectiveIPIntelURL(),
+		IPIntelTimeout: cfg.EffectiveIPIntelTimeout(),
 		EndpointChecks: cfg.Probe.EndpointChecks,
 	}
 }
@@ -397,28 +405,33 @@ func (m *MihomoSidecar) SelectProxy(slot int, proxyName string) error {
 	return nil
 }
 
-func doProbeRequest(client *http.Client, method, targetURL string, maxBytes int64) (int, string, string, error) {
+func doProbeRequestWithHeaders(client *http.Client, method, targetURL string, maxBytes int64) (int, string, http.Header, string, error) {
 	if method == "" {
 		method = http.MethodGet
 	}
 	req, err := http.NewRequest(method, targetURL, nil)
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", nil, "", err
 	}
 	req.Header.Set("User-Agent", desktopUA)
 	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return 0, "", "", err
+		return 0, "", nil, "", err
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
-		return resp.StatusCode, resp.Request.URL.String(), "", err
+		return resp.StatusCode, resp.Request.URL.String(), resp.Header, "", err
 	}
-	return resp.StatusCode, resp.Request.URL.String(), string(raw), nil
+	return resp.StatusCode, resp.Request.URL.String(), resp.Header, string(raw), nil
+}
+
+func doProbeRequest(client *http.Client, method, targetURL string, maxBytes int64) (int, string, string, error) {
+	status, finalURL, _, body, err := doProbeRequestWithHeaders(client, method, targetURL, maxBytes)
+	return status, finalURL, body, err
 }
 
 func doProbeGet(client *http.Client, targetURL string) (int, string, string, error) {
@@ -477,6 +490,161 @@ func probeClaude(client *http.Client, targetURL string) string {
 		return "TEMP_ERROR"
 	}
 	return "TEMP_ERROR"
+}
+
+func probeClaudeWeb(client *http.Client, targetURL string) string {
+	status, finalURL, headers, body, err := doProbeRequestWithHeaders(client, http.MethodGet, targetURL, 64<<10)
+	if err != nil {
+		return "TEMP_ERROR"
+	}
+	if isRateLimitStatus(status) {
+		return "RATE_LIMITED"
+	}
+	if status == http.StatusUnavailableForLegalReasons {
+		return "BLOCKED"
+	}
+	if containsAnyFold(finalURL, []string{"app-unavailable", "unavailable"}) != "" ||
+		containsAnyFold(body, []string{"not available in your country", "country, region", "region is not supported", "unavailable in your region", "app-unavailable"}) != "" {
+		return "BLOCKED"
+	}
+	if headers != nil && strings.EqualFold(strings.TrimSpace(headers.Get("cf-mitigated")), "challenge") {
+		return "CHALLENGE"
+	}
+	if status == http.StatusForbidden {
+		if containsAnyFold(body, []string{"just a moment", "attention required", "sorry, you have been blocked", "cf-chl-", "enable javascript and cookies to continue"}) != "" {
+			return "CHALLENGE"
+		}
+		return "CHALLENGE"
+	}
+	if status >= 200 && status < 400 {
+		return "OK"
+	}
+	return "TEMP_ERROR"
+}
+
+func mergeClaudeStatus(apiStatus, webStatus string) string {
+	if webStatus == "" {
+		return apiStatus
+	}
+	rank := func(s string) int {
+		switch s {
+		case "BLOCKED":
+			return 5
+		case "RATE_LIMITED":
+			return 4
+		case "CHALLENGE":
+			return 3
+		case "TEMP_ERROR":
+			return 2
+		case "OK":
+			return 1
+		default:
+			return 2
+		}
+	}
+	if rank(webStatus) > rank(apiStatus) {
+		return webStatus
+	}
+	return apiStatus
+}
+
+type ipIntelCacheEntry struct {
+	ipType    string
+	expiresAt time.Time
+}
+
+var (
+	ipIntelMu    sync.RWMutex
+	ipIntelCache = make(map[string]ipIntelCacheEntry)
+)
+
+var datacenterASNKeywords = []string{
+	"amazon", "aws", "google cloud", "microsoft", "azure", "digitalocean",
+	"linode", "akamai", "vultr", "hetzner", "ovh", "oracle", "cloudflare",
+	"datacenter", "data center", "hosting", "colocation", "alibaba", "aliyun",
+	"tencent", "choopa", "contabo", "scaleway", "fly.io", "leaseweb", "m247",
+	"quadranet", "psychz", "zenlayer", "racknerd", "hostinger", "kamatera",
+	"upcloud", "fastly", "server", "vps",
+}
+
+func classifyIPIntelJSON(raw string) string {
+	var payload struct {
+		Status     string `json:"status"`
+		Success    *bool  `json:"success"`
+		ISP        string `json:"isp"`
+		Org        string `json:"org"`
+		AS         string `json:"as"`
+		Hosting    bool   `json:"hosting"`
+		Proxy      bool   `json:"proxy"`
+		Connection struct {
+			ISP  string `json:"isp"`
+			Org  string `json:"org"`
+			Type string `json:"type"`
+		} `json:"connection"`
+		Security struct {
+			Hosting bool `json:"hosting"`
+			Proxy   bool `json:"proxy"`
+			VPN     bool `json:"vpn"`
+		} `json:"security"`
+	}
+	if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+		return ""
+	}
+	if payload.Success != nil && !*payload.Success {
+		return ""
+	}
+	if payload.Status != "" && !strings.EqualFold(payload.Status, "success") {
+		return ""
+	}
+	if payload.Hosting || payload.Proxy || payload.Security.Hosting || payload.Security.Proxy || payload.Security.VPN {
+		return "datacenter"
+	}
+	combined := strings.ToLower(strings.Join([]string{
+		payload.ISP, payload.Org, payload.AS,
+		payload.Connection.ISP, payload.Connection.Org, payload.Connection.Type,
+	}, " "))
+	for _, kw := range datacenterASNKeywords {
+		if strings.Contains(combined, kw) {
+			return "datacenter"
+		}
+	}
+	connType := strings.ToLower(strings.TrimSpace(payload.Connection.Type))
+	if connType == "isp" || connType == "residential" {
+		return "residential"
+	}
+	return ""
+}
+
+func lookupIPIntel(client *http.Client, exitIP, urlTemplate string) string {
+	ip := strings.TrimSpace(exitIP)
+	tpl := strings.TrimSpace(urlTemplate)
+	if ip == "" || tpl == "" {
+		return ""
+	}
+	cacheKey := tpl + "|" + ip
+	now := time.Now()
+	ipIntelMu.RLock()
+	if ent, ok := ipIntelCache[cacheKey]; ok && now.Before(ent.expiresAt) {
+		ipIntelMu.RUnlock()
+		return ent.ipType
+	}
+	ipIntelMu.RUnlock()
+
+	targetURL := tpl
+	if strings.Contains(tpl, "%s") {
+		targetURL = fmt.Sprintf(tpl, url.PathEscape(ip))
+	}
+	status, _, body, err := doProbeRequest(client, http.MethodGet, targetURL, 64<<10)
+	if err != nil || status < 200 || status >= 300 {
+		return ""
+	}
+	ipType := classifyIPIntelJSON(body)
+	if ipType != "" {
+		ipIntelMu.Lock()
+		ipIntelCache[cacheKey] = ipIntelCacheEntry{ipType: ipType, expiresAt: now.Add(6 * time.Hour)}
+		ipIntelMu.Unlock()
+	}
+	return ipType
 }
 
 // ProbeViaProxy runs the default geo-block probe through the given HTTP proxy URL.
@@ -541,6 +709,10 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 	clURL := opts.ClaudeURL
 	if clURL == "" {
 		clURL = claudeAPIURL
+	}
+	clWebURL := opts.ClaudeWebURL
+	if clWebURL == "" && opts.ClaudeURL == "" {
+		clWebURL = claudeWebURL
 	}
 
 	var exitIP, cfLoc string
@@ -729,7 +901,14 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 		serviceStatus["openai"] = probeOpenAI(client, oaURL)
 	}
 	if opts.CheckClaude {
-		serviceStatus["claude"] = probeClaude(client, clURL)
+		clAPI := probeClaude(client, clURL)
+		serviceStatus["claude_api"] = clAPI
+		clWeb := ""
+		if clWebURL != "" {
+			clWeb = probeClaudeWeb(client, clWebURL)
+			serviceStatus["claude_web"] = clWeb
+		}
+		serviceStatus["claude"] = mergeClaudeStatus(clAPI, clWeb)
 	}
 
 	if rateLimitReason != "" {
@@ -779,6 +958,18 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 	if len(serviceStatus) == 0 {
 		serviceStatus = nil
 	}
+	var observedIPType string
+	if opts.CheckIPIntel && exitIP != "" {
+		intelClient := client
+		if opts.IPIntelTimeout > 0 && opts.IPIntelTimeout != timeout {
+			intelClient = &http.Client{Timeout: opts.IPIntelTimeout, Transport: transport}
+		}
+		tpl := opts.IPIntelURL
+		if tpl == "" {
+			tpl = "https://ipwho.is/%s"
+		}
+		observedIPType = lookupIPIntel(intelClient, exitIP, tpl)
+	}
 	return state.ProbeOutcome{
 		Result:          "OK",
 		ExitIP:          exitIP,
@@ -787,5 +978,6 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 		LatencyMS:       latencyMS,
 		TargetLatencyMS: targetLatencyMS,
 		ServiceStatus:   serviceStatus,
+		ObservedIPType:  observedIPType,
 	}
 }

@@ -672,3 +672,61 @@ func TestEvaluateGroupManualOverrideLock(t *testing.T) {
 		t.Fatalf("expected SWITCH to SG01 after lock expiry, got action=%s target=%s reason=%s", res3.Action, res3.TargetNode, res3.Reason)
 	}
 }
+
+func TestEvaluateGroupClaudeProfileAudit(t *testing.T) {
+	now := time.Date(2026, 12, 2, 22, 0, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "us-res:443",
+			Name:        "[AI专用] US-Res 🏠",
+			Status:      "OK",
+			ExitIP:      "66.1.2.3",
+			CFLoc:       "US",
+			LatencyMS:   100,
+			LastProbeAt: nowStr,
+		},
+	}
+
+	fc := newFakeController()
+	fc.proxies["Claude专用"] = &ProxyInfo{
+		Name: "Claude专用",
+		Type: "Selector",
+		Now:  "[AI专用] US-Res 🏠",
+		All:  []string{"[AI专用] US-Res 🏠", "REJECT-DROP"},
+	}
+	fc.rules = []RuleInfo{
+		{Type: "DomainSuffix", Payload: "claude.com", Proxy: "DIRECT"},
+		{Type: "RuleSet", Payload: "anthropic", Proxy: "Claude专用"},
+	}
+
+	res, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group: config.ControllerGroupConfig{
+			Name:          "Claude专用",
+			Profile:       "claude",
+			UpgradeOnIdle: true,
+		},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("evaluate group: %v", err)
+	}
+
+	joined := strings.Join(res.AuditWarnings, "\n")
+	for _, want := range []string{
+		"claude.com -> DIRECT precedes group rules",
+		"fail_closed disabled",
+		"upgrade_on_idle enabled",
+		"probe.services.claude is disabled",
+		"no UDP/443 QUIC REJECT rule detected",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected audit warning containing %q, got:\n%s", want, joined)
+		}
+	}
+}

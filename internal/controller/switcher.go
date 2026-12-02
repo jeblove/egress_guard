@@ -266,7 +266,13 @@ func countGroupConnections(client Client, groupName string) (int, error) {
 
 func isCriticalAIDomainPayload(payload string) bool {
 	p := strings.ToLower(strings.TrimSpace(payload))
-	for _, kw := range []string{"claude.ai", "anthropic.com", "anthropic", "openai.com", "chatgpt.com", "gemini.google.com", "jetski-webchannel.googleapis.com"} {
+	for _, kw := range []string{
+		"claude.ai", "claude.com", "claudeusercontent.com", "clau.de",
+		"claudemcpclient.com", "claudemcpcontent.com",
+		"anthropic.com", "anthropic",
+		"openai.com", "chatgpt.com",
+		"gemini.google.com", "jetski-webchannel.googleapis.com",
+	} {
 		if p == kw || strings.HasSuffix(p, "."+kw) {
 			return true
 		}
@@ -274,7 +280,7 @@ func isCriticalAIDomainPayload(payload string) bool {
 	return false
 }
 
-func auditGroupRules(client Client, groupName string) []string {
+func auditGroupRules(client Client, groupName, profileName string) []string {
 	rules, err := client.GetRules()
 	if err != nil || len(rules) == 0 {
 		return nil
@@ -282,7 +288,14 @@ func auditGroupRules(client Client, groupName string) []string {
 	var warnings []string
 	hasGroupRules := false
 	hasClaudeRule := false
+	hasUDP443Reject := false
 	for _, r := range rules {
+		if strings.EqualFold(r.Proxy, "REJECT") {
+			low := strings.ToLower(r.Payload)
+			if strings.Contains(low, "udp") && strings.Contains(low, "443") {
+				hasUDP443Reject = true
+			}
+		}
 		if r.Proxy == groupName {
 			hasGroupRules = true
 			low := strings.ToLower(r.Payload)
@@ -297,6 +310,9 @@ func auditGroupRules(client Client, groupName string) []string {
 	}
 	if hasGroupRules && !hasClaudeRule {
 		warnings = append(warnings, fmt.Sprintf("no claude/anthropic rule targeting %q detected", groupName))
+	}
+	if strings.EqualFold(strings.TrimSpace(profileName), "claude") && !hasUDP443Reject {
+		warnings = append(warnings, fmt.Sprintf("no UDP/443 QUIC REJECT rule detected for claude group %q (PC browsers may leak via HTTP/3)", groupName))
 	}
 	return warnings
 }
@@ -369,7 +385,18 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 	}
 
 	if params.Group.AuditRulesEnabled() {
-		res.AuditWarnings = append(res.AuditWarnings, auditGroupRules(params.Client, params.Group.Name)...)
+		res.AuditWarnings = append(res.AuditWarnings, auditGroupRules(params.Client, params.Group.Name, params.Group.Profile)...)
+		if strings.EqualFold(strings.TrimSpace(params.Group.Profile), "claude") {
+			if !params.Group.FailClosed.IsEnabled() {
+				res.AuditWarnings = append(res.AuditWarnings, fmt.Sprintf("claude profile group %q has fail_closed disabled (risk of IP leak on node exhaustion)", params.Group.Name))
+			}
+			if params.Group.UpgradeOnIdle {
+				res.AuditWarnings = append(res.AuditWarnings, fmt.Sprintf("claude profile group %q has upgrade_on_idle enabled (may rotate exit IP during idle windows)", params.Group.Name))
+			}
+			if params.Cfg != nil && !params.Cfg.CheckClaudeEnabled() {
+				res.AuditWarnings = append(res.AuditWarnings, fmt.Sprintf("claude profile group %q is active while probe.services.claude is disabled", params.Group.Name))
+			}
+		}
 	}
 
 	lookup := buildNodeLookup(params.Rows, poolTag)

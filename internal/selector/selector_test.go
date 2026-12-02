@@ -195,3 +195,25 @@ func TestLowMultiplierAndDownloadPenalty(t *testing.T) {
 		t.Fatalf("expected download node penalized -18, got %s mult=%v", ranked[3].NodeKey, ranked[3].Breakdown.MultiplierPenalty)
 	}
 }
+
+func TestEffectiveIPTypeOverridesSpoofedName(t *testing.T) {
+	rows := []state.NodeRow{
+		{NodeKey: "spoof:443", Name: "[AI专用]🇺🇸US-家宽🏠", Status: "OK", ExitIP: "159.89.1.10", CFLoc: "US", LatencyMS: 80, IPType: "datacenter", ServiceStatus: `{"claude":"OK"}`},
+		{NodeKey: "real-res:443", Name: "[AI专用]🇺🇸US-Node-01", Status: "OK", ExitIP: "99.10.20.30", CFLoc: "US", LatencyMS: 120, IPType: "residential", ServiceStatus: `{"claude":"OK"}`},
+	}
+
+	prof := config.DefaultProfiles()["claude"]
+	prof.RequireResidential = true
+	prof.RequiredServices = []string{"claude"}
+
+	ranked := RankNodes(rows, ScoreOptions{Profile: prof})
+	if len(ranked) != 2 {
+		t.Fatalf("expected 2 ranked nodes, got %d", len(ranked))
+	}
+	if ranked[0].NodeKey != "real-res:443" || !ranked[0].Eligible || ranked[0].IPType != "residential" {
+		t.Fatalf("expected ASN-verified residential node first and eligible, got %+v", ranked[0])
+	}
+	if ranked[1].NodeKey != "spoof:443" || ranked[1].Eligible || ranked[1].IneligibleReason != "require_residential" || ranked[1].IPType != "datacenter" {
+		t.Fatalf("expected spoofed residential name to be overridden as datacenter and rejected, got %+v", ranked[1])
+	}
+}
