@@ -1,6 +1,6 @@
 # 出口节点智能守卫与防抖热切换方案（`egress-guard`）
 
-> 状态：**Go 单静态二进制 + 智能排序与 Mihomo 防抖热切换已就绪**（更新时间：2026-12-01 UTC+8）
+> 状态：**Go 单静态二进制 + 智能排序与 Mihomo 防抖热切换已就绪**（更新时间：2026-12-02 UTC+8）
 
 ## 1. 背景与目标
 
@@ -38,8 +38,8 @@
 
 1. **`https://www.cloudflare.com/cdn-cgi/trace`**：提取真实 `exit_ip`、`loc` 与基础 RTT `latency_ms`。
 2. **`generativelanguage.googleapis.com` / `gemini.google.com` / `www.google.com`**：检测地区封锁、`429`/`503` 及 `/sorry/` 限流，记录 `target_latency_ms`。
-3. **可配置 `endpoint_checks`**（如 `https://jetski-webchannel.googleapis.com`）：轻量检查 `429`/`503` 限流响应。
-4. **可选 `services.openai` / `services.claude`**：被动检查对应服务接口 HTTP 状态与地区提示，分别写入 `service_status` JSON，供策略组 Profile 按服务过滤。
+3. **可配置 `endpoint_checks`**（如 `google_jetski`、`google_signaling`、`google_jetski_signaling`）：轻量检查 `429`/`503` 限流响应及 `body_block_markers` 地区封锁文本。
+4. **可选 `services.openai` / `services.claude` 与 `ip_intel`**：被动检查对应服务接口 HTTP 状态与地区提示（Claude 同时检查 `api.anthropic.com` 与 `claude.ai`），分别写入 `service_status` JSON，供策略组 Profile 按服务过滤；支持可选 `ip_intel` 进行真实 ASN/ISP 住宅属性校验。
 
 状态分层：
 - `BLOCKED_GEO`：连续命中 `confirm_blocked_count`（默认 `2`）后排除，并连坐传播至同一 `exit_ip` 的活跃节点（受 `circuit_breaker` 保护）。
@@ -50,7 +50,7 @@
 
 `Tier 1 (OK+合规) > Tier 2 (OK+不满足Profile严格约束) > Tier 3 (UNKNOWN) > Tier 4 (RATE_LIMITED/HIGH_LATENCY/SUSPECT) > Tier 5 (TEMP_ERROR) > Tier 6 (BLOCKED/EXCLUDED)`
 
-内置四套权重预设：`balanced`、`claude`、`gemini`、`gpt`，综合计算：健康基础分 + 延迟曲线分 + 住宅/原生权重 + 同地区亲和（热切时）+ 偏好地区权重 − 共享 `exit_ip` 拥挤惩罚 − 近期限流冷却惩罚 + 稳定性微调。
+内置四套权重预设：`balanced`、`claude`、`gemini`、`gpt`，综合计算：健康基础分 + 延迟曲线分 + 住宅/原生权重 + 同地区亲和（热切时）+ 偏好地区权重 − 低倍率/下载节点拥挤惩罚 − 共享 `exit_ip` 拥挤惩罚 − 近期限流冷却惩罚 + 稳定性微调。当节点池健康/优质节点数或 Top-1 评分低于阈值时触发应急全量重筛，并受滑动窗口预算与 Gotify 告急告警保护。
 
 ## 4. 防泄露谨慎模式（`fail_closed`）
 
