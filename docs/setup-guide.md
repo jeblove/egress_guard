@@ -25,7 +25,7 @@
 
 ## 第二步：OpenClash / Mihomo 配置
 
-参考通用配置片段：[ai-egress-snippet.yaml](file:///opt/code/ai-node-guard/deploy/openclash/ai-egress-snippet.yaml)，将对应段落合入你的 OpenClash 配置文件：
+参考通用配置片段：[ai-egress-snippet.yaml](../deploy/openclash/ai-egress-snippet.yaml)，将对应段落合入你的 OpenClash 配置文件：
 
 1. **`proxy-providers`**：
    - 方案 A：配置 `substore` 指向 `http://<substore-host>:<port>/<backend-path>/download/collection/<collection-name>?target=ClashMeta`。
@@ -34,7 +34,7 @@
    - 创建 `🤖 AI出口`（`select`）和 `🤖 AI出口(自动)`（`fallback`），使用 `filter: "(?i)(AI专用)"`。
    - **防泄露要点**：`🤖 AI出口` 的 `proxies` 列表中**不要放 `DIRECT`**，建议只放 `🤖 AI出口(自动)` 与 `REJECT-DROP`。这只影响 AI 流量熔断，不会影响国内直连。
 3. **`rule-providers` 与 `rules`**：
-   - 直接订阅 `MetaCubeX/meta-rules-dat` 的 `anthropic.mrs`、`openai.mrs`、`google-gemini.mrs`（社区自动维护），并按需叠加本仓库的 [ai-domains.yaml](file:///opt/code/ai-node-guard/deploy/rules/ai-domains.yaml)。
+   - 直接订阅 `MetaCubeX/meta-rules-dat` 的 `anthropic.mrs`、`openai.mrs`、`google-gemini.mrs`（社区自动维护），并按需叠加本仓库的 [ai-domains.yaml](../deploy/rules/ai-domains.yaml)。
    - 在 AI 规则前添加精确作用域的 `UDP/443` 拦截规则（阻断 QUIC/HTTP3 绕过，同样不影响国内直连）。
 4. **`external-controller`（仅 `smart_switch` 模式需要）**：
    - 在 OpenClash 设置中确保已启用外部控制端口（如 `9090`）与 `secret`，并在 `egress-guard` 的 `config.yaml` 中填入对应的 `controller.endpoints`。
@@ -59,4 +59,4 @@
    # 3. 确认无误后，开启 guard_mode: smart_switch 并以守护进程运行
    ./bin/egress-guard --config config.yaml --daemon
    ```
-4. 生产常驻部署可参考 [deploy.sh](file:///opt/code/ai-node-guard/deploy/deploy.sh) 与 [ai-node-guard-daemon.service](file:///opt/code/ai-node-guard/deploy/ai-node-guard-daemon.service)。
+4. 生产常驻部署可参考 [deploy.sh](../deploy/deploy.sh) 与 [ai-node-guard-daemon.service](../deploy/ai-node-guard-daemon.service)。
