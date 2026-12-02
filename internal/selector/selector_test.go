@@ -171,3 +171,27 @@ func TestHardRegionBlockAndProfileAllowExclude(t *testing.T) {
 		t.Fatalf("expected TW excluded via profile.excluded_regions, got %+v", poolEx)
 	}
 }
+
+func TestLowMultiplierAndDownloadPenalty(t *testing.T) {
+	rows := []state.NodeRow{
+		{NodeKey: "tw-low:443", Name: "[AI专用]🇨🇳TW01 / 0.5x / Hinet🏠", Status: "OK", ExitIP: "1.1.1.1", CFLoc: "TW", LatencyMS: 200},
+		{NodeKey: "tw-norm:443", Name: "[AI专用]🇨🇳TW02 / 1.5x / Hinet🏠", Status: "OK", ExitIP: "1.1.1.2", CFLoc: "TW", LatencyMS: 200},
+		{NodeKey: "us-dl:443", Name: "[AI专用]🇺🇸US15 / 0.01x / ⏬", Status: "OK", ExitIP: "2.2.2.2", CFLoc: "US", LatencyMS: 200},
+		{NodeKey: "us-norm:443", Name: "[AI专用]🇺🇸US08 / 1.5x🌟", Status: "OK", ExitIP: "3.3.3.3", CFLoc: "US", LatencyMS: 200},
+	}
+
+	prof := config.DefaultProfiles()["balanced"]
+	ranked := RankNodes(rows, ScoreOptions{Profile: prof})
+	if len(ranked) != 4 {
+		t.Fatalf("expected 4 ranked nodes, got %d", len(ranked))
+	}
+	if ranked[0].NodeKey != "tw-norm:443" {
+		t.Fatalf("expected 1.5x residential node first, got %s (%v)", ranked[0].NodeKey, ranked[0].Breakdown.Summary())
+	}
+	if ranked[1].NodeKey != "tw-low:443" || ranked[1].Breakdown.MultiplierPenalty != -12 {
+		t.Fatalf("expected 0.5x node penalized -12, got %s mult=%v", ranked[1].NodeKey, ranked[1].Breakdown.MultiplierPenalty)
+	}
+	if ranked[3].NodeKey != "us-dl:443" || ranked[3].Breakdown.MultiplierPenalty != -18 {
+		t.Fatalf("expected download node penalized -18, got %s mult=%v", ranked[3].NodeKey, ranked[3].Breakdown.MultiplierPenalty)
+	}
+}

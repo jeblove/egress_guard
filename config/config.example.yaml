@@ -97,6 +97,7 @@ ranking:
       same_region_weight: 25
       shared_ip_penalty: 12
       max_shared_ip_penalty: 36
+      low_multiplier_penalty: 12
       preferred_regions: { US: 15, JP: 10, SG: 10, TW: 5 }
       soft_latency_ms: 1000
       require_residential: false

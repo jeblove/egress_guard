@@ -175,9 +175,10 @@ type ScoreProfileConfig struct {
 	ResidentialWeight  float64            `yaml:"residential_weight"`
 	NativeWeight       float64            `yaml:"native_weight"`
 	SameRegionWeight   float64            `yaml:"same_region_weight"`
-	SharedIPPenalty    float64            `yaml:"shared_ip_penalty"`
-	MaxSharedIPPenalty float64            `yaml:"max_shared_ip_penalty"`
-	PreferredRegions   map[string]float64 `yaml:"preferred_regions"`
+	SharedIPPenalty      float64            `yaml:"shared_ip_penalty"`
+	MaxSharedIPPenalty   float64            `yaml:"max_shared_ip_penalty"`
+	LowMultiplierPenalty float64            `yaml:"low_multiplier_penalty"`
+	PreferredRegions     map[string]float64 `yaml:"preferred_regions"`
 	SoftLatencyMS      int                `yaml:"soft_latency_ms"`
 	RequireResidential bool               `yaml:"require_residential"`
 }
@@ -189,9 +190,10 @@ type scoreProfilePatch struct {
 	ResidentialWeight  *float64           `yaml:"residential_weight"`
 	NativeWeight       *float64           `yaml:"native_weight"`
 	SameRegionWeight   *float64           `yaml:"same_region_weight"`
-	SharedIPPenalty    *float64           `yaml:"shared_ip_penalty"`
-	MaxSharedIPPenalty *float64           `yaml:"max_shared_ip_penalty"`
-	PreferredRegions   map[string]float64 `yaml:"preferred_regions"`
+	SharedIPPenalty      *float64           `yaml:"shared_ip_penalty"`
+	MaxSharedIPPenalty   *float64           `yaml:"max_shared_ip_penalty"`
+	LowMultiplierPenalty *float64           `yaml:"low_multiplier_penalty"`
+	PreferredRegions     map[string]float64 `yaml:"preferred_regions"`
 	SoftLatencyMS      *int               `yaml:"soft_latency_ms"`
 	RequireResidential *bool              `yaml:"require_residential"`
 }
@@ -455,40 +457,44 @@ type OpenClashHostSpec struct {
 func DefaultProfiles() map[string]ScoreProfileConfig {
 	return map[string]ScoreProfileConfig{
 		"balanced": {
-			ResidentialWeight:  35,
-			NativeWeight:       15,
-			SameRegionWeight:   25,
-			SharedIPPenalty:    12,
-			MaxSharedIPPenalty: 36,
-			PreferredRegions:   map[string]float64{"US": 15, "JP": 10, "SG": 10, "TW": 5},
-			SoftLatencyMS:      1000,
+			ResidentialWeight:    35,
+			NativeWeight:         15,
+			SameRegionWeight:     25,
+			SharedIPPenalty:      12,
+			MaxSharedIPPenalty:   36,
+			LowMultiplierPenalty: 12,
+			PreferredRegions:     map[string]float64{"US": 15, "JP": 10, "SG": 10, "TW": 5},
+			SoftLatencyMS:        1000,
 		},
 		"claude": {
-			ResidentialWeight:  60,
-			NativeWeight:       20,
-			SameRegionWeight:   15,
-			SharedIPPenalty:    15,
-			MaxSharedIPPenalty: 45,
-			PreferredRegions:   map[string]float64{"US": 15, "TW": 8, "JP": 8, "SG": 6},
-			SoftLatencyMS:      1200,
+			ResidentialWeight:    60,
+			NativeWeight:         20,
+			SameRegionWeight:     15,
+			SharedIPPenalty:      15,
+			MaxSharedIPPenalty:   45,
+			LowMultiplierPenalty: 15,
+			PreferredRegions:     map[string]float64{"US": 15, "TW": 8, "JP": 8, "SG": 6},
+			SoftLatencyMS:        1200,
 		},
 		"gemini": {
-			ResidentialWeight:  25,
-			NativeWeight:       15,
-			SameRegionWeight:   35,
-			SharedIPPenalty:    15,
-			MaxSharedIPPenalty: 45,
-			PreferredRegions:   map[string]float64{"US": 15, "JP": 12, "SG": 10, "TW": 8},
-			SoftLatencyMS:      1000,
+			ResidentialWeight:    25,
+			NativeWeight:         15,
+			SameRegionWeight:     35,
+			SharedIPPenalty:      15,
+			MaxSharedIPPenalty:   45,
+			LowMultiplierPenalty: 12,
+			PreferredRegions:     map[string]float64{"US": 15, "JP": 12, "SG": 10, "TW": 8},
+			SoftLatencyMS:        1000,
 		},
 		"gpt": {
-			ResidentialWeight:  20,
-			NativeWeight:       10,
-			SameRegionWeight:   25,
-			SharedIPPenalty:    12,
-			MaxSharedIPPenalty: 36,
-			PreferredRegions:   map[string]float64{"US": 12, "JP": 12, "SG": 10, "TW": 6},
-			SoftLatencyMS:      1000,
+			ResidentialWeight:    20,
+			NativeWeight:         10,
+			SameRegionWeight:     25,
+			SharedIPPenalty:      12,
+			MaxSharedIPPenalty:   36,
+			LowMultiplierPenalty: 10,
+			PreferredRegions:     map[string]float64{"US": 12, "JP": 12, "SG": 10, "TW": 6},
+			SoftLatencyMS:        1000,
 		},
 	}
 }
@@ -551,6 +557,9 @@ func applyProfilePatch(base ScoreProfileConfig, patch scoreProfilePatch) ScorePr
 	}
 	if patch.MaxSharedIPPenalty != nil {
 		out.MaxSharedIPPenalty = *patch.MaxSharedIPPenalty
+	}
+	if patch.LowMultiplierPenalty != nil {
+		out.LowMultiplierPenalty = *patch.LowMultiplierPenalty
 	}
 	if patch.PreferredRegions != nil {
 		out.PreferredRegions = make(map[string]float64, len(patch.PreferredRegions))

@@ -6,6 +6,7 @@ import (
 	"math"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,6 +23,7 @@ type ScoreBreakdown struct {
 	SameRegion        float64
 	PreferredRegion   float64
 	SharedIP          float64
+	MultiplierPenalty float64
 	RateLimitCooldown float64
 	AvoidExitIP       float64
 	Stability         float64
@@ -41,10 +43,29 @@ func (b ScoreBreakdown) Summary() string {
 	add("same_loc", b.SameRegion)
 	add("pref_loc", b.PreferredRegion)
 	add("shared", b.SharedIP)
+	add("mult", b.MultiplierPenalty)
 	add("rl_cd", b.RateLimitCooldown)
 	add("avoid_ip", b.AvoidExitIP)
 	add("stab", b.Stability)
 	return strings.Join(parts, ",")
+}
+
+var multiplierRegexp = regexp.MustCompile(`(?i)(?:^|[\s/|_-])(\d+(?:\.\d+)?)\s*(?:x|倍(?:率)?)(?:$|[\s/|_-])`)
+
+func extractMultiplier(name string) (float64, bool) {
+	m := multiplierRegexp.FindStringSubmatch(name)
+	if len(m) < 2 {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(m[1], 64)
+	if err != nil || v <= 0 {
+		return 0, false
+	}
+	return v, true
+}
+
+func isDownloadNode(name string) bool {
+	return strings.Contains(name, "⏬") || strings.Contains(strings.ToLower(name), "download")
 }
 
 // ScoredNode pairs a NodeRow with its evaluated tier, score, and routing eligibility.
@@ -317,6 +338,14 @@ func RankNodes(rows []state.NodeRow, opts ScoreOptions) []ScoredNode {
 			bd.SharedIP = -pen
 		}
 
+		if opts.Profile.LowMultiplierPenalty > 0 {
+			if isDownloadNode(r.Name) {
+				bd.MultiplierPenalty = -1.5 * opts.Profile.LowMultiplierPenalty
+			} else if mult, ok := extractMultiplier(r.Name); ok && mult < 1.0 {
+				bd.MultiplierPenalty = -opts.Profile.LowMultiplierPenalty
+			}
+		}
+
 		appliedRL := false
 		if r.LastRateLimitedAt != "" {
 			if rlTime, err := time.ParseInLocation(common.TimeLayout, r.LastRateLimitedAt, common.UTC8); err == nil {
@@ -349,8 +378,8 @@ func RankNodes(rows []state.NodeRow, opts ScoreOptions) []ScoredNode {
 		}
 
 		total := bd.BaseHealth + bd.Latency + bd.IPType + bd.SameRegion +
-			bd.PreferredRegion + bd.SharedIP + bd.RateLimitCooldown +
-			bd.AvoidExitIP + bd.Stability
+			bd.PreferredRegion + bd.SharedIP + bd.MultiplierPenalty +
+			bd.RateLimitCooldown + bd.AvoidExitIP + bd.Stability
 
 		scored = append(scored, ScoredNode{
 			NodeKey:            r.NodeKey,
