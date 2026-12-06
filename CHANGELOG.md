@@ -4,9 +4,18 @@
 
 | 版本 | 日期 | 一句话 |
 | --- | --- | --- |
+| 0.3.1 | 2026-12-03 | 增强切优防抖与节点池粘性保护，避免健康节点因小幅评分波动频繁换 IP |
 | 0.3.0 | 2026-12-02 | 进阶为 AI 节点加权智能选择、异步双循环热切换与 `fail_closed` 防泄露守卫 |
 | 0.2.0 | 2026-11-30 | 主干切换为 Go 单静态二进制，并支持单 `mihomo` 多槽位并发探测 |
 | 0.1.0 | 2026-11-29 | 完成核心探测、状态机、Sub-Store 联动及 systemd 观察模式部署 |
+
+## [0.3.1] — 2026-12-03
+
+### Fix（防频繁换 IP 与池粘性保护）
+
+- **空闲切优独立冷却与当前节点复测**：为 `controller.targets[].groups[]` 新增 `upgrade_cooldown_seconds`（默认 `3600` 秒），将“闲时切优”冷却与故障切换 `cooldown_seconds`（180 秒）解耦；在触发 `upgrade_on_idle` 切换前先对当前节点执行一次 `ReprobeFn` 原地复测，避免单次延迟抖动导致不必要地更换出口 IP。
+- **全量池成员粘性保护**：新增 `discovery.pool_replace_score_delta`（默认 `15`）与 `SelectDiscoveryPoolWithStickiness`，保护仍在 `Tier 1` 健康的既有池成员及当前路由组正在使用的 `active_node` 不被微小分差踢出 Sub-Store 池。
+- **保守默认示例**：`config/config.example.yaml` 默认将 `upgrade_on_idle` 设为 `false`，优先保持健康在用 IP 稳定。
 
 ## [0.3.0] — 2026-12-02
 

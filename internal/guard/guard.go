@@ -216,6 +216,31 @@ func filterDiscoveryScope(cfg *config.Config, allProxies []common.Proxy) ([]comm
 	return out, nil
 }
 
+func collectProtectedActiveKeys(store *state.Store, poolTag string, ranked []selector.ScoredNode) map[string]struct{} {
+	if store == nil || len(ranked) == 0 {
+		return nil
+	}
+	states, err := store.ListGroupStates()
+	if err != nil || len(states) == 0 {
+		return nil
+	}
+	rows := make([]state.NodeRow, 0, len(ranked))
+	for _, s := range ranked {
+		rows = append(rows, s.Row)
+	}
+	lookup := buildNodeKeyLookup(poolTag, rows)
+	out := make(map[string]struct{})
+	for _, gs := range states {
+		if gs.ActiveNode == "" {
+			continue
+		}
+		if key, ok := lookup(gs.ActiveNode); ok {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
 func evaluatePoolDegradation(cfg *config.Config, rows []state.NodeRow, scopedKeys map[string]struct{}, now time.Time) (existingPool map[string]struct{}, degradedReason string) {
 	existingPool = make(map[string]struct{})
 	healthyPoolCount := 0
@@ -800,7 +825,12 @@ func runPoolCycleWithSidecar(
 		}
 
 		if discoveryEnabled {
-			pool := selector.SelectDiscoveryPool(stats.ranked, cfg.Discovery.PoolSize)
+			protectedKeys := collectProtectedActiveKeys(store, cfg.Discovery.PoolTag, stats.ranked)
+			pool := selector.SelectDiscoveryPoolWithStickiness(stats.ranked, cfg.Discovery.PoolSize, selector.PoolStickinessOptions{
+				ExistingPoolKeys:  existingPool,
+				ProtectedKeys:     protectedKeys,
+				ReplaceScoreDelta: cfg.Discovery.EffectivePoolReplaceScoreDelta(),
+			})
 			if len(pool) > 0 {
 				stats.poolKeys = make(map[string]struct{}, len(pool))
 				for _, p := range pool {

@@ -217,3 +217,33 @@ func TestEffectiveIPTypeOverridesSpoofedName(t *testing.T) {
 		t.Fatalf("expected spoofed residential name to be overridden as datacenter and rejected, got %+v", ranked[1])
 	}
 }
+
+func TestSelectDiscoveryPoolWithStickiness(t *testing.T) {
+	ranked := []ScoredNode{
+		{NodeKey: "challenger-small", Tier: 1, Score: 130, EffectiveLatencyMS: 100},
+		{NodeKey: "challenger-big", Tier: 1, Score: 150, EffectiveLatencyMS: 90},
+		{NodeKey: "existing-pool", Tier: 1, Score: 120, EffectiveLatencyMS: 120},
+		{NodeKey: "active-node", Tier: 1, Score: 105, EffectiveLatencyMS: 200},
+	}
+
+	// Case 1: challenger-small (130) cannot displace existing-pool (120 + 15 = 135); active-node (105) is protected.
+	subRanked := []ScoredNode{ranked[0], ranked[2], ranked[3]}
+	pool1 := SelectDiscoveryPoolWithStickiness(subRanked, 2, PoolStickinessOptions{
+		ExistingPoolKeys:  map[string]struct{}{"existing-pool": {}},
+		ProtectedKeys:     map[string]struct{}{"active-node": {}},
+		ReplaceScoreDelta: 15,
+	})
+	if len(pool1) != 2 || pool1[0].NodeKey != "existing-pool" || pool1[1].NodeKey != "active-node" {
+		t.Fatalf("expected existing-pool and active-node retained in ranked order, got %+v", pool1)
+	}
+
+	// Case 2: challenger-big (150) beats existing-pool (120 + 15 = 135) -> replaces existing-pool; active-node still protected.
+	pool2 := SelectDiscoveryPoolWithStickiness(ranked, 2, PoolStickinessOptions{
+		ExistingPoolKeys:  map[string]struct{}{"existing-pool": {}},
+		ProtectedKeys:     map[string]struct{}{"active-node": {}},
+		ReplaceScoreDelta: 15,
+	})
+	if len(pool2) != 2 || pool2[0].NodeKey != "challenger-big" || pool2[1].NodeKey != "active-node" {
+		t.Fatalf("expected challenger-big and active-node in ranked order, got %+v", pool2)
+	}
+}

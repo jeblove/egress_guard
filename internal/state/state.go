@@ -797,6 +797,38 @@ ON CONFLICT(target_name, group_name) DO UPDATE SET
 	return nil
 }
 
+// ListGroupStates returns all persisted target/group switching state records.
+func (s *Store) ListGroupStates() ([]GroupState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	const q = `
+SELECT target_name, group_name, active_node, active_fail_streak, idle_upgrade_streak,
+       last_switch_at, last_switch_from, last_switch_to, last_switch_reason,
+       fail_closed_active, manual_override_until, updated_at
+FROM group_states
+`
+	rows, err := s.db.Query(q)
+	if err != nil {
+		return nil, fmt.Errorf("list group_states: %w", err)
+	}
+	defer rows.Close()
+
+	var out []GroupState
+	for rows.Next() {
+		var gs GroupState
+		if err := rows.Scan(
+			&gs.TargetName, &gs.GroupName, &gs.ActiveNode, &gs.ActiveFailStreak, &gs.IdleUpgradeStreak,
+			&gs.LastSwitchAt, &gs.LastSwitchFrom, &gs.LastSwitchTo, &gs.LastSwitchReason,
+			&gs.FailClosedActive, &gs.ManualOverrideUntil, &gs.UpdatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("scan group_state: %w", err)
+		}
+		out = append(out, gs)
+	}
+	return out, rows.Err()
+}
+
 // GetMeta retrieves a metadata string value by key, returning "" if not found.
 func (s *Store) GetMeta(key string) (string, error) {
 	s.mu.Lock()

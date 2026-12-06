@@ -730,3 +730,109 @@ func TestEvaluateGroupClaudeProfileAudit(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateGroupIdleUpgradeCooldownAndReprobeAbort(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+	now := time.Date(2026, 12, 2, 14, 0, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "sg1|1",
+			Name:        "[AI专用] 新加坡共享 01",
+			Status:      "OK",
+			ExitIP:      "10.0.0.1",
+			CFLoc:       "SG",
+			LatencyMS:   1400, // transient high latency (still < 1500ms) -> lower score
+			LastProbeAt: nowStr,
+		},
+		{
+			NodeKey:     "tw1|1",
+			Name:        "[AI专用]🇨🇳TW01 / Hinet🏠",
+			Status:      "OK",
+			ExitIP:      "10.0.0.2",
+			CFLoc:       "TW",
+			LatencyMS:   200,
+			LastProbeAt: nowStr,
+		},
+	}
+
+	cfg := &config.Config{
+		Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()},
+	}
+	fc := newFakeController()
+	fc.proxies["🤖 AI出口"] = &ProxyInfo{
+		Name: "🤖 AI出口",
+		Type: "Selector",
+		Now:  "[AI专用] 新加坡共享 01",
+		All:  []string{"[AI专用] 新加坡共享 01", "[AI专用]🇨🇳TW01 / Hinet🏠"},
+	}
+
+	groupCfg := config.ControllerGroupConfig{
+		Name:                   "🤖 AI出口",
+		UpgradeOnIdle:          true,
+		UpgradeScoreDelta:      25,
+		UpgradeCooldownSeconds: 3600,
+		CooldownSeconds:        180,
+		IdleMaxConnections:     0,
+		IdleConfirmChecks:      1,
+	}
+
+	// 1. Switched 10 minutes ago -> fault cooldown (180s) has passed, but upgrade_cooldown_seconds (3600s) blocks idle upgrade.
+	if err := store.SaveGroupState(state.GroupState{
+		TargetName:   "home",
+		GroupName:    "🤖 AI出口",
+		ActiveNode:   "[AI专用] 新加坡共享 01",
+		LastSwitchAt: now.Add(-10 * time.Minute).Format(common.TimeLayout),
+		UpdatedAt:    nowStr,
+	}); err != nil {
+		t.Fatalf("save group state: %v", err)
+	}
+
+	resCooldown, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  groupCfg,
+		Cfg:    cfg,
+		Store:  store,
+		Client: fc,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil || resCooldown.Action != "KEEP" || !strings.HasPrefix(resCooldown.Reason, "idle_upgrade_cooldown:") {
+		t.Fatalf("expected KEEP idle_upgrade_cooldown, got %+v err=%v", resCooldown, err)
+	}
+
+	// 2. After upgrade_cooldown_seconds (2h later), ReprobeFn shows current node's latency is actually 100ms,
+	//    shrinking score delta below 25 -> aborts upgrade.
+	resAbort, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  groupCfg,
+		Cfg:    cfg,
+		Store:  store,
+		Client: fc,
+		Rows:   rows,
+		Now:    now.Add(2 * time.Hour),
+		ReprobeFn: func(nodeKey string) (state.NodeRow, error) {
+			if nodeKey == "sg1|1" {
+				return state.NodeRow{
+					NodeKey:       "sg1|1",
+					Name:          "[AI专用] 新加坡共享 01",
+					Status:        "OK",
+					ExitIP:        "10.0.0.1",
+					CFLoc:         "SG",
+					LatencyMS:     100, // fresh probe is fast -> delta drops from ~60 to ~45 (< 50)
+					ConsecutiveOK: 10,
+					LastProbeAt:   now.Add(2 * time.Hour).Format(common.TimeLayout),
+				}, nil
+			}
+			return rows[1], nil
+		},
+	})
+	if err != nil || resAbort.Action != "KEEP" || !strings.HasPrefix(resAbort.Reason, "idle_upgrade_aborted_after_reprobe:") {
+		t.Fatalf("expected KEEP idle_upgrade_aborted_after_reprobe, got %+v err=%v", resAbort, err)
+	}
+}

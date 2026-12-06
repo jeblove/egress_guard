@@ -158,12 +158,7 @@ func stripDaemonTags(name, poolTag string) string {
 	return strings.TrimSpace(strings.Join(strings.Fields(out), " "))
 }
 
-func findActiveNodeKey(client controller.Client, groupName, poolTag string, rows []state.NodeRow) string {
-	info, err := client.GetProxy(groupName)
-	if err != nil || info == nil {
-		return ""
-	}
-
+func buildNodeKeyLookup(poolTag string, rows []state.NodeRow) func(string) (string, bool) {
 	byExact := make(map[string]string, len(rows))
 	byStripped := make(map[string]string, len(rows))
 	ambiguous := make(map[string]bool)
@@ -183,7 +178,7 @@ func findActiveNodeKey(client controller.Client, groupName, poolTag string, rows
 		}
 	}
 
-	lookup := func(name string) (string, bool) {
+	return func(name string) (string, bool) {
 		if k, ok := byExact[name]; ok {
 			return k, true
 		}
@@ -195,6 +190,15 @@ func findActiveNodeKey(client controller.Client, groupName, poolTag string, rows
 		}
 		return "", false
 	}
+}
+
+func findActiveNodeKey(client controller.Client, groupName, poolTag string, rows []state.NodeRow) string {
+	info, err := client.GetProxy(groupName)
+	if err != nil || info == nil {
+		return ""
+	}
+
+	lookup := buildNodeKeyLookup(poolTag, rows)
 
 	cur := info.Now
 	visited := map[string]bool{groupName: true}

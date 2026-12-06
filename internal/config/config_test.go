@@ -191,3 +191,58 @@ ranking:
 		t.Fatalf("unexpected AllowedRegions: %+v", p.AllowedRegions)
 	}
 }
+
+func TestStickinessAndUpgradeCooldownDefaults(t *testing.T) {
+	tmp := t.TempDir()
+	path := filepath.Join(tmp, "stickiness.yaml")
+	raw := `
+guard_mode: smart_switch
+controller:
+  targets:
+    - name: home
+      api_url: http://127.0.0.1:9090
+      groups:
+        - name: "AI"
+`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatalf("write stickiness.yaml: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load stickiness.yaml: %v", err)
+	}
+	if got := cfg.Discovery.EffectivePoolReplaceScoreDelta(); got != 15 {
+		t.Fatalf("expected default PoolReplaceScoreDelta 15, got %v", got)
+	}
+	if got := cfg.Controller.Targets[0].Groups[0].EffectiveUpgradeCooldownSeconds(); got != 3600 {
+		t.Fatalf("expected default UpgradeCooldownSeconds 3600, got %d", got)
+	}
+
+	// Explicit 0 disables pool_replace_score_delta.
+	pathZero := filepath.Join(tmp, "zero.yaml")
+	rawZero := `
+guard_mode: smart_switch
+discovery:
+  pool_replace_score_delta: 0
+controller:
+  targets:
+    - name: home
+      api_url: http://127.0.0.1:9090
+      groups:
+        - name: "AI"
+          upgrade_cooldown_seconds: 7200
+`
+	if err := os.WriteFile(pathZero, []byte(rawZero), 0o644); err != nil {
+		t.Fatalf("write zero.yaml: %v", err)
+	}
+	cfgZero, err := Load(pathZero)
+	if err != nil {
+		t.Fatalf("Load zero.yaml: %v", err)
+	}
+	if got := cfgZero.Discovery.EffectivePoolReplaceScoreDelta(); got != 0 {
+		t.Fatalf("expected explicit PoolReplaceScoreDelta 0, got %v", got)
+	}
+	if got := cfgZero.Controller.Targets[0].Groups[0].EffectiveUpgradeCooldownSeconds(); got != 7200 {
+		t.Fatalf("expected explicit UpgradeCooldownSeconds 7200, got %d", got)
+	}
+}

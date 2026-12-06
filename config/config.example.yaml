@@ -51,6 +51,7 @@ discovery:
   emergency_max_runs: 2 # max emergency full re-discoveries per window before Gotify alert (0 = unlimited)
   refresh_interval_hours: 24 # low-frequency re-planning to minimize upstream churn
   sync_trigger: on_material_change # on_material_change | emergency_only | always
+  pool_replace_score_delta: 15 # challenger outside pool must beat existing healthy pool member by >= this delta (0 disables)
 
 probe:
   include_pattern: "(?i)(AI专用|AI风控排除)"
@@ -180,8 +181,9 @@ controller:
           cooldown_seconds: 180
           standby_precheck_max_age_seconds: 180
           manual_override_lock_minutes: 30 # lock auto-switching when manual proxy change is detected (0 disables)
-          upgrade_on_idle: true # switch to much higher-scoring node only when active group connections <= idle_max_connections
+          upgrade_on_idle: false # keep healthy active IP by default; set true to upgrade when idle and score delta is large enough
           upgrade_score_delta: 25
+          upgrade_cooldown_seconds: 3600 # minimum stay before idle-window upgrade (separate from fault cooldown_seconds)
           idle_max_connections: 0
           idle_confirm_checks: 2
           audit_rules: true

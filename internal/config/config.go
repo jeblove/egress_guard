@@ -104,8 +104,9 @@ type DiscoveryConfig struct {
 	MinTopScore          float64 `yaml:"min_top_score"`
 	EmergencyWindowHours float64 `yaml:"emergency_window_hours"`
 	EmergencyMaxRuns     *int    `yaml:"emergency_max_runs"`
-	RefreshIntervalHours float64 `yaml:"refresh_interval_hours"`
-	SyncTrigger          string  `yaml:"sync_trigger"` // on_material_change (default) | emergency_only | always
+	RefreshIntervalHours  float64  `yaml:"refresh_interval_hours"`
+	SyncTrigger           string   `yaml:"sync_trigger"` // on_material_change (default) | emergency_only | always
+	PoolReplaceScoreDelta *float64 `yaml:"pool_replace_score_delta"`
 }
 
 // ProbeServicesConfig toggles per-AI service probes.
@@ -275,6 +276,7 @@ type ControllerGroupConfig struct {
 	ManualOverrideLockMinutes    *int             `yaml:"manual_override_lock_minutes"`
 	UpgradeOnIdle                bool             `yaml:"upgrade_on_idle"`
 	UpgradeScoreDelta            float64          `yaml:"upgrade_score_delta"`
+	UpgradeCooldownSeconds       int              `yaml:"upgrade_cooldown_seconds"`
 	IdleMaxConnections           int              `yaml:"idle_max_connections"`
 	IdleConfirmChecks            int              `yaml:"idle_confirm_checks"`
 	AuditRules                   *bool            `yaml:"audit_rules"`
@@ -293,6 +295,7 @@ func (g *ControllerGroupConfig) UnmarshalYAML(value *yaml.Node) error {
 		CooldownSeconds:              180,
 		StandbyPrecheckMaxAgeSeconds: 180,
 		UpgradeScoreDelta:            25,
+		UpgradeCooldownSeconds:       3600,
 		IdleConfirmChecks:            2,
 	}
 	if err := value.Decode(&raw); err != nil {
@@ -384,6 +387,14 @@ func (g ControllerGroupConfig) EffectiveUpgradeScoreDelta() float64 {
 		return 25
 	}
 	return g.UpgradeScoreDelta
+}
+
+// EffectiveUpgradeCooldownSeconds returns the minimum cooldown between idle-window upgrades (default 3600s).
+func (g ControllerGroupConfig) EffectiveUpgradeCooldownSeconds() int {
+	if g.UpgradeCooldownSeconds <= 0 {
+		return 3600
+	}
+	return g.UpgradeCooldownSeconds
 }
 
 // EffectiveIdleMaxConnections returns the maximum active group connections considered idle (default 0).
@@ -598,6 +609,17 @@ func applyProfilePatch(base ScoreProfileConfig, patch scoreProfilePatch) ScorePr
 		out.RequireResidential = *patch.RequireResidential
 	}
 	return out
+}
+
+// EffectivePoolReplaceScoreDelta returns the score advantage required for a challenger to displace an existing healthy pool member (default 15, 0 disables).
+func (d DiscoveryConfig) EffectivePoolReplaceScoreDelta() float64 {
+	if d.PoolReplaceScoreDelta == nil {
+		return 15
+	}
+	if *d.PoolReplaceScoreDelta < 0 {
+		return 0
+	}
+	return *d.PoolReplaceScoreDelta
 }
 
 // GuardModeNormalized returns the normalized guard_mode (defaults to exclude_only).

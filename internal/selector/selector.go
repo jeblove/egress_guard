@@ -432,19 +432,89 @@ func RankNodes(rows []state.NodeRow, opts ScoreOptions) []ScoredNode {
 	return scored
 }
 
+// PoolStickinessOptions parameterizes retention hysteresis when updating the discovery pool.
+type PoolStickinessOptions struct {
+	ExistingPoolKeys  map[string]struct{}
+	ProtectedKeys     map[string]struct{} // e.g. currently active router nodes; always retained while Tier == 1
+	ReplaceScoreDelta float64             // challenger outside pool must beat existing pool member by >= this delta
+}
+
 // SelectDiscoveryPool selects the top-K eligible healthy nodes from a ranked slice.
 func SelectDiscoveryPool(scored []ScoredNode, poolSize int) []ScoredNode {
+	return SelectDiscoveryPoolWithStickiness(scored, poolSize, PoolStickinessOptions{})
+}
+
+// SelectDiscoveryPoolWithStickiness selects the top-K eligible healthy nodes while protecting
+// currently active nodes and applying replacement hysteresis to existing healthy pool members.
+// Returned nodes preserve their original ranked order.
+func SelectDiscoveryPoolWithStickiness(scored []ScoredNode, poolSize int, opts PoolStickinessOptions) []ScoredNode {
 	if poolSize <= 0 {
 		poolSize = 20
 	}
-	pool := make([]ScoredNode, 0, poolSize)
-	for _, s := range scored {
+
+	type tier1Entry struct {
+		origIdx        int
+		protected      bool
+		retentionScore float64
+	}
+	var tier1 []tier1Entry
+	for i, s := range scored {
 		if s.Tier != 1 {
 			continue
 		}
-		pool = append(pool, s)
-		if len(pool) >= poolSize {
-			break
+		_, isProtected := opts.ProtectedKeys[s.NodeKey]
+		retention := s.Score
+		if opts.ReplaceScoreDelta > 0 {
+			if _, inPool := opts.ExistingPoolKeys[s.NodeKey]; inPool {
+				retention += opts.ReplaceScoreDelta
+			}
+		}
+		tier1 = append(tier1, tier1Entry{
+			origIdx:        i,
+			protected:      isProtected,
+			retentionScore: retention,
+		})
+	}
+
+	if len(tier1) <= poolSize {
+		pool := make([]ScoredNode, 0, len(tier1))
+		for _, e := range tier1 {
+			pool = append(pool, scored[e.origIdx])
+		}
+		return pool
+	}
+
+	// Fast path when no stickiness/protection applies.
+	if len(opts.ProtectedKeys) == 0 && (opts.ReplaceScoreDelta <= 0 || len(opts.ExistingPoolKeys) == 0) {
+		pool := make([]ScoredNode, 0, poolSize)
+		for i := 0; i < poolSize; i++ {
+			pool = append(pool, scored[tier1[i].origIdx])
+		}
+		return pool
+	}
+
+	rankedRetention := make([]tier1Entry, len(tier1))
+	copy(rankedRetention, tier1)
+	sort.SliceStable(rankedRetention, func(i, j int) bool {
+		a, b := rankedRetention[i], rankedRetention[j]
+		if a.protected != b.protected {
+			return a.protected
+		}
+		if a.retentionScore != b.retentionScore {
+			return a.retentionScore > b.retentionScore
+		}
+		return a.origIdx < b.origIdx
+	})
+
+	selected := make(map[int]bool, poolSize)
+	for i := 0; i < poolSize; i++ {
+		selected[rankedRetention[i].origIdx] = true
+	}
+
+	pool := make([]ScoredNode, 0, poolSize)
+	for _, e := range tier1 {
+		if selected[e.origIdx] {
+			pool = append(pool, scored[e.origIdx])
 		}
 	}
 	return pool

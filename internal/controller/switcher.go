@@ -593,15 +593,15 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		}
 	}
 
-	cooldownRemaining := func() int {
-		if gs == nil || gs.LastSwitchAt == "" {
+	cooldownRemainingFor := func(cooldownSec int) int {
+		if gs == nil || gs.LastSwitchAt == "" || cooldownSec <= 0 {
 			return 0
 		}
 		lastSwitch, parseErr := time.ParseInLocation(common.TimeLayout, gs.LastSwitchAt, common.UTC8)
 		if parseErr != nil {
 			return 0
 		}
-		cooldown := time.Duration(params.Group.EffectiveCooldownSeconds()) * time.Second
+		cooldown := time.Duration(cooldownSec) * time.Second
 		elapsed := now.Sub(lastSwitch)
 		if elapsed >= 0 && elapsed < cooldown {
 			return int((cooldown - elapsed).Seconds())
@@ -652,7 +652,7 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		if params.Group.UpgradeOnIdle && currentScored != nil && len(standby) > 0 {
 			delta := standby[0].Score - currentScored.Score
 			if delta >= deltaThreshold {
-				if rem := cooldownRemaining(); rem > 0 {
+				if rem := cooldownRemainingFor(params.Group.EffectiveUpgradeCooldownSeconds()); rem > 0 {
 					nextGS.IdleUpgradeStreak = 0
 					if err := saveState(nextGS); err != nil {
 						return res, err
@@ -672,38 +672,76 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 					idleStreak := prevIdle + 1
 					neededIdle := params.Group.EffectiveIdleConfirmChecks()
 					if idleStreak >= neededIdle {
-						chosen, chosenRow, chosenScored := pickStandby(true)
-						actualDelta := delta
-						if chosenScored != nil {
-							actualDelta = chosenScored.Score - currentScored.Score
+						// Re-probe the current node before committing an idle upgrade so transient latency jitter does not trigger unnecessary IP rotation.
+						if params.ReprobeFn != nil && !params.DryRun && hasCurrentRow {
+							if freshCur, probeErr := params.ReprobeFn(currentRow.NodeKey); probeErr == nil {
+								lookup.byKey[freshCur.NodeKey] = freshCur
+								currentRow = freshCur
+								rowCopy := freshCur
+								res.PreviousNodeRow = &rowCopy
+								ranked = rankWithCurrent(currentRow, true, true)
+								currentScored = findScored(ranked, currentRow.NodeKey)
+								standby = buildStandbyList(ranked, effectiveNow, directChild)
+								if len(standby) > 3 {
+									res.StandbyList = standby[:3]
+								} else {
+									res.StandbyList = standby
+								}
+								healthy2, sev2, reason2 := assessHealth(currentRow, true, currentScored, params.Group)
+								if !healthy2 {
+									healthy = false
+									severity = sev2
+									reason = reason2
+								} else if currentScored != nil && len(standby) > 0 {
+									delta = standby[0].Score - currentScored.Score
+								} else {
+									delta = 0
+								}
+							}
 						}
-						if chosen != nil && actualDelta >= deltaThreshold {
-							upReason := fmt.Sprintf("idle_upgrade:delta=%.1f,conns=%d", actualDelta, activeConns)
-							res.TargetNode = chosen.RouterName
-							res.TargetNodeRow = chosenRow
-							res.TargetScored = chosenScored
-							res.Reason = upReason
-							if params.DryRun {
-								res.Action = "WOULD_SWITCH"
+
+						if healthy && delta >= deltaThreshold && len(standby) > 0 {
+							chosen, chosenRow, chosenScored := pickStandby(true)
+							actualDelta := delta
+							if chosenScored != nil && currentScored != nil {
+								actualDelta = chosenScored.Score - currentScored.Score
+							}
+							if chosen != nil && actualDelta >= deltaThreshold {
+								upReason := fmt.Sprintf("idle_upgrade:delta=%.1f,conns=%d", actualDelta, activeConns)
+								res.TargetNode = chosen.RouterName
+								res.TargetNodeRow = chosenRow
+								res.TargetScored = chosenScored
+								res.Reason = upReason
+								if params.DryRun {
+									res.Action = "WOULD_SWITCH"
+									return res, nil
+								}
+								if err := params.Client.SelectProxy(params.Group.Name, chosen.RouterName); err != nil {
+									return res, err
+								}
+								upgradeGS := state.GroupState{
+									ActiveNode:        chosen.RouterName,
+									ActiveFailStreak:  0,
+									IdleUpgradeStreak: 0,
+									LastSwitchAt:      nowStr,
+									LastSwitchFrom:    effectiveNow,
+									LastSwitchTo:      chosen.RouterName,
+									LastSwitchReason:  upReason,
+									FailClosedActive:  0,
+								}
+								if err := saveState(upgradeGS); err != nil {
+									return res, err
+								}
+								res.Action = "SWITCH"
 								return res, nil
 							}
-							if err := params.Client.SelectProxy(params.Group.Name, chosen.RouterName); err != nil {
+						} else if healthy {
+							nextGS.IdleUpgradeStreak = 0
+							if err := saveState(nextGS); err != nil {
 								return res, err
 							}
-							upgradeGS := state.GroupState{
-								ActiveNode:        chosen.RouterName,
-								ActiveFailStreak:  0,
-								IdleUpgradeStreak: 0,
-								LastSwitchAt:      nowStr,
-								LastSwitchFrom:    effectiveNow,
-								LastSwitchTo:      chosen.RouterName,
-								LastSwitchReason:  upReason,
-								FailClosedActive:  0,
-							}
-							if err := saveState(upgradeGS); err != nil {
-								return res, err
-							}
-							res.Action = "SWITCH"
+							res.Action = "KEEP"
+							res.Reason = fmt.Sprintf("idle_upgrade_aborted_after_reprobe:delta=%.1f", delta)
 							return res, nil
 						}
 					} else {
@@ -731,6 +769,7 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 			}
 		}
 
+	if healthy {
 		nextGS.IdleUpgradeStreak = 0
 		if err := saveState(nextGS); err != nil {
 			return res, err
@@ -738,6 +777,15 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		res.Action = "KEEP"
 		res.Reason = reason
 		return res, nil
+	}
+	// If current node became unhealthy during idle-upgrade re-probe, re-rank with AvoidExitIPs.
+	ranked = rankWithCurrent(currentRow, hasCurrentRow, false)
+	standby = buildStandbyList(ranked, effectiveNow, directChild)
+	if len(standby) > 3 {
+		res.StandbyList = standby[:3]
+	} else {
+		res.StandbyList = standby
+	}
 	}
 
 	// Hysteresis & optional in-place confirmation re-probe for non-hard failures.
@@ -816,7 +864,7 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 
 	// Cooldown guard for non-hard / non-recovery failures.
 	if severity != "hard" && severity != "fail_closed" {
-		if rem := cooldownRemaining(); rem > 0 {
+		if rem := cooldownRemainingFor(params.Group.EffectiveCooldownSeconds()); rem > 0 {
 			res.Action = "KEEP"
 			res.Reason = fmt.Sprintf("cooldown_active:%ds_remaining(%s)", rem, reason)
 			return res, nil
