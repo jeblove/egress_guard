@@ -196,6 +196,8 @@ controller:
 daemon:
   pool_refresh_interval_minutes: 20
   watchdog_interval_seconds: 60
+  pool_fail_alert_threshold: 3          # consecutive pool refresh failures before Gotify alert
+  pool_fail_alert_cooldown_minutes: 360 # minimum minutes between repeated failure alerts
 
 circuit_breaker:
   min_healthy_nodes: 2

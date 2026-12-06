@@ -450,10 +450,12 @@ type ControllerConfig struct {
 	Targets []ControllerTargetConfig `yaml:"targets"`
 }
 
-// DaemonConfig configures asynchronous dual-loop daemon intervals.
+// DaemonConfig configures asynchronous dual-loop daemon intervals and pool refresh alerts.
 type DaemonConfig struct {
-	PoolRefreshIntervalMinutes int `yaml:"pool_refresh_interval_minutes"`
-	WatchdogIntervalSeconds    int `yaml:"watchdog_interval_seconds"`
+	PoolRefreshIntervalMinutes   int `yaml:"pool_refresh_interval_minutes"`
+	WatchdogIntervalSeconds      int `yaml:"watchdog_interval_seconds"`
+	PoolFailAlertThreshold       int `yaml:"pool_fail_alert_threshold"`
+	PoolFailAlertCooldownMinutes int `yaml:"pool_fail_alert_cooldown_minutes"`
 }
 
 // CircuitBreakerConfig protects against mass node exclusion.
@@ -842,8 +844,10 @@ func Load(configPath string) (*Config, error) {
 			TopNSyncWindow:     5,
 		},
 		Daemon: DaemonConfig{
-			PoolRefreshIntervalMinutes: 20,
-			WatchdogIntervalSeconds:    60,
+			PoolRefreshIntervalMinutes:   20,
+			WatchdogIntervalSeconds:      60,
+			PoolFailAlertThreshold:       3,
+			PoolFailAlertCooldownMinutes: 360,
 		},
 		CircuitBreaker: CircuitBreakerConfig{
 			MinHealthyNodes: 2,

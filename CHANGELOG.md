@@ -16,6 +16,7 @@
 - **空闲切优独立冷却与当前节点复测**：为 `controller.targets[].groups[]` 新增 `upgrade_cooldown_seconds`（默认 `3600` 秒），将“闲时切优”冷却与故障切换 `cooldown_seconds`（180 秒）解耦；在触发 `upgrade_on_idle` 切换前先对当前节点执行一次 `ReprobeFn` 原地复测，避免单次延迟抖动导致不必要地更换出口 IP。
 - **全量池成员粘性保护**：新增 `discovery.pool_replace_score_delta`（默认 `15`）与 `SelectDiscoveryPoolWithStickiness`，保护仍在 `Tier 1` 健康的既有池成员及当前路由组正在使用的 `active_node` 不被微小分差踢出 Sub-Store 池。
 - **保守默认示例**：`config/config.example.yaml` 默认将 `upgrade_on_idle` 设为 `false`，优先保持健康在用 IP 稳定。
+- **订阅/节点池连续刷新失败去重告警**：新增 `daemon.pool_fail_alert_threshold`（默认 `3` 次）与 `daemon.pool_fail_alert_cooldown_minutes`（默认 `360` 分钟），当上游 Sub-Store 或池刷新连续失败达到阈值时发送去重 Gotify 告警，并在恢复成功后重置计数。
 
 ## [0.3.0] — 2026-12-02
 

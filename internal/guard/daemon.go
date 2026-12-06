@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -269,6 +271,7 @@ func RunDaemon(ctx context.Context, cfg *config.Config, opts RunOptions, deps *D
 		}
 
 		stats, _, _, cycleErr := runPoolCycleWithSidecar(cfg, store, runOpts, d, ensureFn)
+		handlePoolRefreshResult(cfg, store, d, opts.DryRun, cycleErr, common.NowUTC8())
 		if cycleErr != nil {
 			log.Printf("[ERROR] Daemon pool refresh cycle failed: %v", cycleErr)
 			return
@@ -396,4 +399,61 @@ func RunDaemon(ctx context.Context, cfg *config.Config, opts RunOptions, deps *D
 	log.Printf("[INFO] Daemon shutting down gracefully...")
 	wg.Wait()
 	return nil
+}
+
+// handlePoolRefreshResult tracks consecutive pool refresh failures in SQLite meta
+// and sends a cooldown-deduplicated Gotify alert once the failure streak reaches threshold.
+func handlePoolRefreshResult(cfg *config.Config, store *state.Store, d Deps, dryRun bool, cycleErr error, now time.Time) {
+	if store == nil {
+		return
+	}
+	if cycleErr == nil {
+		if prev, _ := store.GetMeta("pool_fail_streak"); prev != "" && prev != "0" {
+			_ = store.SetMeta("pool_fail_streak", "0")
+		}
+		if prevAlert, _ := store.GetMeta("pool_fail_alert_at"); prevAlert != "" {
+			_ = store.SetMeta("pool_fail_alert_at", "")
+		}
+		return
+	}
+
+	streak := 0
+	if raw, _ := store.GetMeta("pool_fail_streak"); raw != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n > 0 {
+			streak = n
+		}
+	}
+	streak++
+	_ = store.SetMeta("pool_fail_streak", strconv.Itoa(streak))
+
+	threshold := 3
+	cooldownMins := 360
+	if cfg != nil {
+		if cfg.Daemon.PoolFailAlertThreshold > 0 {
+			threshold = cfg.Daemon.PoolFailAlertThreshold
+		}
+		if cfg.Daemon.PoolFailAlertCooldownMinutes > 0 {
+			cooldownMins = cfg.Daemon.PoolFailAlertCooldownMinutes
+		}
+	}
+
+	if dryRun || d.SendGotify == nil || streak < threshold {
+		return
+	}
+
+	cooldown := time.Duration(cooldownMins) * time.Minute
+	alertStr, _ := store.GetMeta("pool_fail_alert_at")
+	shouldAlert := alertStr == ""
+	if !shouldAlert {
+		if alertDT, parseErr := time.ParseInLocation(common.TimeLayout, alertStr, common.UTC8); parseErr != nil || now.Sub(alertDT) >= cooldown {
+			shouldAlert = true
+		}
+	}
+	if !shouldAlert {
+		return
+	}
+
+	msg := fmt.Sprintf("连续失败次数: %d\n最近错误: %v", streak, cycleErr)
+	d.SendGotify(cfg, "ai-node-guard 订阅/节点池刷新连续失败", msg, 7)
+	_ = store.SetMeta("pool_fail_alert_at", now.Format(common.TimeLayout))
 }

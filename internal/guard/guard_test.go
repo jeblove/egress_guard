@@ -735,3 +735,71 @@ func TestShouldRunDiscoveryQualityAndBudget(t *testing.T) {
 		t.Fatalf("expected deduplicated Gotify alert count=1, got %d", gotifyAlerts)
 	}
 }
+
+func TestHandlePoolRefreshResultAlertCooldownAndReset(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer store.Close()
+
+	cfg := &config.Config{
+		Daemon: config.DaemonConfig{
+			PoolFailAlertThreshold:       3,
+			PoolFailAlertCooldownMinutes: 360,
+		},
+	}
+
+	var alerts int
+	deps := Deps{
+		SendGotify: func(_ *config.Config, title, message string, priority int) bool {
+			alerts++
+			return true
+		},
+	}
+
+	t0 := time.Date(2026, 12, 6, 10, 0, 0, 0, common.UTC8)
+	sampleErr := fmt.Errorf("substore 500")
+
+	// Failures 1 & 2: below threshold -> no alert.
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0)
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(20*time.Minute))
+	if alerts != 0 {
+		t.Fatalf("expected 0 alerts before threshold, got %d", alerts)
+	}
+
+	// Failure 3: reaches threshold -> 1st alert.
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(40*time.Minute))
+	if alerts != 1 {
+		t.Fatalf("expected 1 alert at threshold, got %d", alerts)
+	}
+
+	// Failure 4 within 6h cooldown -> deduplicated, still 1.
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(60*time.Minute))
+	if alerts != 1 {
+		t.Fatalf("expected deduplicated alert count=1 within cooldown, got %d", alerts)
+	}
+
+	// Failure after 6h cooldown -> 2nd alert.
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(401*time.Minute))
+	if alerts != 2 {
+		t.Fatalf("expected 2nd alert after cooldown, got %d", alerts)
+	}
+
+	// Success resets streak and alert timestamp.
+	handlePoolRefreshResult(cfg, store, deps, false, nil, t0.Add(420*time.Minute))
+	if streak, _ := store.GetMeta("pool_fail_streak"); streak != "0" {
+		t.Fatalf("expected streak reset to 0, got %q", streak)
+	}
+
+	// New outage requires 3 consecutive failures again before alerting.
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(440*time.Minute))
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(460*time.Minute))
+	if alerts != 2 {
+		t.Fatalf("expected still 2 alerts before new streak reaches 3, got %d", alerts)
+	}
+	handlePoolRefreshResult(cfg, store, deps, false, sampleErr, t0.Add(480*time.Minute))
+	if alerts != 3 {
+		t.Fatalf("expected 3rd alert on new outage reaching threshold, got %d", alerts)
+	}
+}
