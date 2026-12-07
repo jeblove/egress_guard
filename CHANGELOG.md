@@ -22,6 +22,8 @@
 
 ## [0.3.1] — 2026-12-03
 
+> 注：v0.3.1 当时未单独打 tag / 发布二进制，其改动已包含在 v0.3.2 的发布产物中。
+
 ### Fix（防频繁换 IP 与池粘性保护）
 
 - **空闲切优独立冷却与当前节点复测**：为 `controller.targets[].groups[]` 新增 `upgrade_cooldown_seconds`（默认 `3600` 秒），将“闲时切优”冷却与故障切换 `cooldown_seconds`（180 秒）解耦；在触发 `upgrade_on_idle` 切换前先对当前节点执行一次 `ReprobeFn` 原地复测，避免单次延迟抖动导致不必要地更换出口 IP。
