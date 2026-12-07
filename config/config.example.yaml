@@ -105,6 +105,22 @@ probe:
       rate_limit_statuses: [429, 503]
       body_block_markers: ["User location is not supported"]
       enabled: true
+  # Authenticated Antigravity (AI Code) location probe.
+  # Anonymous Google endpoints reply 401 before the location check, so a node that is
+  # "anonymous OK, authenticated blocked" (e.g. Detected location: CN) is invisible without it.
+  # token_file must be a readable copy of the agy OAuth token
+  # (~/.gemini/antigravity-cli/antigravity-oauth-token); the agy CLI refreshes it on use.
+  aicode:
+    enabled: false
+    # Relative to the guard working directory; e.g. secrets/antigravity-oauth-token
+    token_file: secrets/antigravity-oauth-token
+    url: https://aicode.googleapis.com/v1alpha:fetchConfig
+    # Optional: refresh the expired access token in memory using the agy OAuth client.
+    # Leave empty to rely on the agy CLI refreshing the token file on use.
+    client_id: ""
+    client_secret: ""
+    oauth_url: https://oauth2.googleapis.com/token
+    oauth_proxy: ""
 
 ranking:
   # enabled: true # defaults from guard_mode (true for smart_rank/smart_switch)

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,6 +46,149 @@ func TestCheckGeminiWebAndGoogleRedirect(t *testing.T) {
 	}
 	if !CheckGoogleSorry("https://www.google.com/sorry/index?continue=https://www.google.com/") {
 		t.Fatal("expected CheckGoogleSorry=true for /sorry/ URL")
+	}
+}
+
+func TestLoadAICodeToken(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		return p
+	}
+
+	valid := write("valid.json", `{"token":{"access_token":"tok-123","expiry":"2999-01-01T00:00:00Z"}}`)
+	if got, err := LoadAICodeToken(valid); err != nil || got != "tok-123" {
+		t.Fatalf("valid token: got (%q, %v)", got, err)
+	}
+
+	expired := write("expired.json", `{"token":{"access_token":"tok-123","expiry":"2000-01-01T00:00:00Z"}}`)
+	if _, err := LoadAICodeToken(expired); err == nil {
+		t.Fatal("expected error for expired token")
+	}
+
+	plain := write("plain.txt", "tok-plain\n")
+	if got, err := LoadAICodeToken(plain); err != nil || got != "tok-plain" {
+		t.Fatalf("plain token: got (%q, %v)", got, err)
+	}
+
+	missing := filepath.Join(dir, "missing.json")
+	if _, err := LoadAICodeToken(missing); err == nil {
+		t.Fatal("expected error for missing token file")
+	}
+}
+
+func TestParseAICodeLocation(t *testing.T) {
+	body := `{"error":{"code":403,"message":"Your location is not eligible for this service at this time. Detected location: CN.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"LOCATION_NOT_ELIGIBLE","domain":"aicode.googleapis.com","metadata":{"error_number":"1008","detected_location":"CN"}}]}}`
+	blocked, loc := parseAICodeLocation([]byte(body))
+	if !blocked || loc != "CN" {
+		t.Fatalf("got (%v, %q), want (true, CN)", blocked, loc)
+	}
+	if blocked, _ := parseAICodeLocation([]byte(`{"experimentConfig":{}}`)); blocked {
+		t.Fatal("expected blocked=false for a normal fetchConfig body")
+	}
+}
+
+func TestLoadAICodeTokenWithRefresh(t *testing.T) {
+	var refreshCalls int
+	tokenSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		refreshCalls++
+		if r.Method != http.MethodPost {
+			t.Errorf("expected POST, got %s", r.Method)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("parse form: %v", err)
+		}
+		if r.PostForm.Get("refresh_token") != "refresh-1" || r.PostForm.Get("client_id") != "cid" {
+			t.Errorf("unexpected form: %v", r.PostForm)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"access_token":"fresh-token","expires_in":3600}`)
+	}))
+	defer tokenSrv.Close()
+
+	dir := t.TempDir()
+	p := filepath.Join(dir, "token.json")
+	if err := os.WriteFile(p, []byte(`{"token":{"access_token":"stale","refresh_token":"refresh-1","expiry":"2000-01-01T00:00:00Z"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts := AICodeTokenOptions{TokenFile: p, ClientID: "cid", ClientSecret: "sec", OAuthURL: tokenSrv.URL}
+	tok, err := LoadAICodeTokenWithRefresh(opts)
+	if err != nil || tok != "fresh-token" {
+		t.Fatalf("refresh: got (%q, %v)", tok, err)
+	}
+	// Second call must hit the in-memory cache, not the endpoint.
+	if tok2, err := LoadAICodeTokenWithRefresh(opts); err != nil || tok2 != "fresh-token" {
+		t.Fatalf("cached refresh: got (%q, %v)", tok2, err)
+	}
+	if refreshCalls != 1 {
+		t.Fatalf("expected 1 refresh call, got %d", refreshCalls)
+	}
+}
+
+func TestProbeViaProxyWithAICodeLocationBlock(t *testing.T) {
+	var aicodeStatus int
+	var aicodeBody string
+	proxySrv := newTestForwardProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cf":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, "ip=104.245.13.231\nloc=US\n")
+		case "/gem-api":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprint(w, `{"error":{"message":"Permission denied on the service."}}`)
+		case "/gem-web":
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `<html>Gemini</html>`)
+		case "/google":
+			w.WriteHeader(http.StatusOK)
+		case "/aicode":
+			w.WriteHeader(aicodeStatus)
+			_, _ = fmt.Fprint(w, aicodeBody)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	opts := func() ProbeOptions {
+		return ProbeOptions{
+			Timeout:        3 * time.Second,
+			BlockedRegions: map[string]struct{}{"CN": {}},
+			CheckGemini:    true,
+			CheckAICode:    true,
+			AICodeToken:    "test-token",
+			AICodeURL:      "http://proxy.test/aicode",
+			CFTraceURL:     "http://proxy.test/cf",
+			GeminiAPIURL:   "http://proxy.test/gem-api",
+			GeminiWebURL:   "http://proxy.test/gem-web",
+			GoogleWebURL:   "http://proxy.test/google",
+		}
+	}
+
+	// 1. Authenticated fetchConfig reports CN -> BLOCKED_GEO with the detected location.
+	aicodeStatus = http.StatusForbidden
+	aicodeBody = `{"error":{"code":403,"message":"Your location is not eligible for this service at this time. Detected location: CN.","details":[{"reason":"LOCATION_NOT_ELIGIBLE","metadata":{"detected_location":"CN"}}]}}`
+	out := ProbeViaProxyWithConfig(proxySrv.URL, opts())
+	if out.Result != "BLOCKED_GEO" || out.Reason != "aicode_location:CN" || out.ServiceStatus["aicode"] != "BLOCKED" {
+		t.Fatalf("unexpected aicode-blocked outcome: %+v", out)
+	}
+
+	// 2. fetchConfig 200 -> aicode OK, overall OK.
+	aicodeStatus = http.StatusOK
+	aicodeBody = `{"experimentConfig":{}}`
+	out2 := ProbeViaProxyWithConfig(proxySrv.URL, opts())
+	if out2.Result != "OK" || out2.ServiceStatus["aicode"] != "OK" {
+		t.Fatalf("unexpected aicode-ok outcome: %+v", out2)
+	}
+
+	// 3. Token rejected (401) must not be treated as a geo block.
+	aicodeStatus = http.StatusUnauthorized
+	aicodeBody = `{"error":{"message":"Request is missing required authentication credential."}}`
+	out3 := ProbeViaProxyWithConfig(proxySrv.URL, opts())
+	if out3.Result != "OK" || out3.ServiceStatus["aicode"] != "UNKNOWN" {
+		t.Fatalf("unexpected aicode-auth outcome: %+v", out3)
 	}
 }
 

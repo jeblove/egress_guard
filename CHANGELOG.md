@@ -4,10 +4,21 @@
 
 | 版本 | 日期 | 一句话 |
 | --- | --- | --- |
+| 0.3.2 | 2026-12-07 | 新增 Antigravity 认证探测，覆盖“匿名全绿、认证后被 Google 判地区不支持”的盲区 |
 | 0.3.1 | 2026-12-03 | 增强切优防抖与节点池粘性保护，避免健康节点因小幅评分波动频繁换 IP |
 | 0.3.0 | 2026-12-02 | 进阶为 AI 节点加权智能选择、异步双循环热切换与 `fail_closed` 防泄露守卫 |
 | 0.2.0 | 2026-11-30 | 主干切换为 Go 单静态二进制，并支持单 `mihomo` 多槽位并发探测 |
 | 0.1.0 | 2026-11-29 | 完成核心探测、状态机、Sub-Store 联动及 systemd 观察模式部署 |
+
+## [0.3.2] — 2026-12-07
+
+### Fix（认证后地区封锁盲区）
+
+- **新增 Antigravity（AI Code）认证探测**：`probe.aicode` 可选读取 `agy` 的 OAuth token，对每个节点请求 `https://aicode.googleapis.com/v1alpha:fetchConfig`。匿名 Google 端点会先返回 `401`，只有带认证才暴露 `LOCATION_NOT_ELIGIBLE`（如 `Detected location: CN`）；命中时判定 `BLOCKED_GEO` 并写入 `service_status.aicode`，从而覆盖“匿名全绿、认证后被 Google 判地区不支持”的节点（如 `104.245.13.231`）。
+- **token 过期安全降级**：读取 token 文件时校验 `expiry`；token 缺失/过期或请求返回 `401` 仅记录 `WARN` 并把该维度标为 `UNKNOWN`，不会误判节点。token 由 `agy` CLI 使用时自动刷新，守卫仅只读。
+- **token 内存自动刷新**：可选配置 `probe.aicode.client_id/client_secret/oauth_url/oauth_proxy`，access token 过期时用 `refresh_token` 在内存中换新（不写回 `agy` token 文件），避免探测因 token 过期而长期失效。
+- **复测不被瞬时错误覆盖**：`suspect` 复测返回 `TEMP_ERROR` 时保留首次 `BLOCKED_GEO` 判定并继续完成二次确认，避免节点网络抖动把确定性的地区封锁判定冲掉（实测 `US06`/`US13`/`US15`/台湾 TK 专线均因此被正确排除）。
+- **测试**：新增 `LoadAICodeToken`、`parseAICodeLocation` 以及代理链路主流程单测。
 
 ## [0.3.1] — 2026-12-03
 

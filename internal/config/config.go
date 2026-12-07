@@ -123,6 +123,24 @@ type IPIntelConfig struct {
 	TimeoutSeconds float64 `yaml:"timeout_seconds"` // default 5
 }
 
+// AICodeProbeConfig configures the authenticated Antigravity (AI Code) location probe.
+//
+// Anonymous Google endpoints cannot detect this block: they always answer 401 before the
+// location check, while an authenticated fetchConfig call returns
+// LOCATION_NOT_ELIGIBLE with the detected country (e.g. "Detected location: CN").
+type AICodeProbeConfig struct {
+	Enabled        bool    `yaml:"enabled"`         // default false
+	TokenFile      string  `yaml:"token_file"`      // agy OAuth token JSON (read-only)
+	URL            string  `yaml:"url"`             // default https://aicode.googleapis.com/v1alpha:fetchConfig
+	TimeoutSeconds float64 `yaml:"timeout_seconds"` // reserved for future per-check timeout
+	// Optional refresh credentials (from the agy binary's OAuth client). When the access
+	// token has expired the guard refreshes it in memory; the agy token file is never written.
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+	OAuthURL     string `yaml:"oauth_url"`   // default https://oauth2.googleapis.com/token
+	OAuthProxy   string `yaml:"oauth_proxy"` // optional HTTP proxy for the refresh call
+}
+
 // EndpointCheckConfig defines an extra HTTP endpoint check for rate limits or blocks.
 type EndpointCheckConfig struct {
 	Name              string   `yaml:"name"`
@@ -178,6 +196,7 @@ type ProbeConfig struct {
 	Services                 ProbeServicesConfig   `yaml:"services"`
 	IPIntel                  IPIntelConfig         `yaml:"ip_intel"`
 	EndpointChecks           []EndpointCheckConfig `yaml:"endpoint_checks"`
+	AICode                   AICodeProbeConfig     `yaml:"aicode"`
 }
 
 // ScoreProfileConfig defines weighted scoring preferences for a routing profile.

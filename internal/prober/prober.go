@@ -35,6 +35,9 @@ const (
 	openAIAPIURL = "https://api.openai.com/v1/models"
 	claudeAPIURL = "https://api.anthropic.com/v1/messages"
 	claudeWebURL = "https://claude.ai"
+	// aicodeConfigURL is the Antigravity "fetchConfig" endpoint, the same call the agy CLI
+	// makes. Only an authenticated request reveals LOCATION_NOT_ELIGIBLE + detected_location.
+	aicodeConfigURL = "https://aicode.googleapis.com/v1alpha:fetchConfig"
 )
 
 // ProbeOptions controls which checks and thresholds are executed for a single proxy probe.
@@ -45,7 +48,12 @@ type ProbeOptions struct {
 	CheckOpenAI    bool
 	CheckClaude    bool
 	CheckIPIntel   bool
+	CheckAICode    bool
 	EndpointChecks []config.EndpointCheckConfig
+
+	// Authenticated Antigravity location probe (optional).
+	AICodeURL   string
+	AICodeToken string
 
 	// Optional endpoint URL overrides (primarily for testing).
 	CFTraceURL     string
@@ -79,6 +87,224 @@ func ProbeOptionsFromConfig(cfg *config.Config, timeout time.Duration, blockedRe
 		IPIntelTimeout: cfg.EffectiveIPIntelTimeout(),
 		EndpointChecks: cfg.Probe.EndpointChecks,
 	}
+}
+
+// LoadAICodeToken reads the agy OAuth token file and returns a still-valid access token.
+// The file is written by the agy CLI (which also refreshes it on use), never by this process.
+func LoadAICodeToken(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read aicode token: %w", err)
+	}
+	var wrapped struct {
+		Token struct {
+			AccessToken string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			Expiry      string `json:"expiry"`
+		} `json:"token"`
+	}
+	if err := json.Unmarshal(raw, &wrapped); err == nil && strings.TrimSpace(wrapped.Token.AccessToken) != "" {
+		if exp := strings.TrimSpace(wrapped.Token.Expiry); exp != "" {
+			if t, perr := time.Parse(time.RFC3339Nano, exp); perr == nil && time.Now().After(t.Add(-30*time.Second)) {
+				return "", fmt.Errorf("aicode access token expired at %s", exp)
+			}
+		}
+		return wrapped.Token.AccessToken, nil
+	}
+	if s := strings.TrimSpace(string(raw)); s != "" && !strings.HasPrefix(s, "{") {
+		return s, nil
+	}
+	return "", errors.New("aicode token file has no access_token")
+}
+
+// AICodeTokenOptions controls loading and refreshing the agy OAuth access token.
+type AICodeTokenOptions struct {
+	TokenFile    string
+	ClientID     string
+	ClientSecret string
+	OAuthURL     string
+	OAuthProxy   string
+	HTTPClient   *http.Client // optional override (tests)
+}
+
+type cachedAICodeToken struct {
+	token     string
+	expiresAt time.Time
+}
+
+var (
+	aicodeTokenMu    sync.Mutex
+	aicodeTokenCache = map[string]cachedAICodeToken{}
+)
+
+// LoadAICodeTokenWithRefresh returns a valid access token, refreshing it in memory when the
+// token file's access token has expired and refresh credentials are configured.
+func LoadAICodeTokenWithRefresh(opts AICodeTokenOptions) (string, error) {
+	path := strings.TrimSpace(opts.TokenFile)
+	if path == "" {
+		return "", errors.New("aicode token_file is empty")
+	}
+	key := path + "|" + strings.TrimSpace(opts.ClientID)
+	aicodeTokenMu.Lock()
+	if ent, ok := aicodeTokenCache[key]; ok && time.Now().Before(ent.expiresAt) {
+		aicodeTokenMu.Unlock()
+		return ent.token, nil
+	}
+	aicodeTokenMu.Unlock()
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read aicode token: %w", err)
+	}
+	var wrapped struct {
+		Token struct {
+			AccessToken  string `json:"access_token"`
+			RefreshToken string `json:"refresh_token"`
+			Expiry       string `json:"expiry"`
+		} `json:"token"`
+	}
+	access, refresh := "", ""
+	if err := json.Unmarshal(raw, &wrapped); err == nil {
+		access = strings.TrimSpace(wrapped.Token.AccessToken)
+		refresh = strings.TrimSpace(wrapped.Token.RefreshToken)
+		if access != "" {
+			if exp := strings.TrimSpace(wrapped.Token.Expiry); exp != "" {
+				if t, perr := time.Parse(time.RFC3339Nano, exp); perr == nil && time.Now().Before(t.Add(-30*time.Second)) {
+					aicodeTokenMu.Lock()
+					aicodeTokenCache[key] = cachedAICodeToken{token: access, expiresAt: t.Add(-30 * time.Second)}
+					aicodeTokenMu.Unlock()
+					return access, nil
+				}
+			}
+		}
+	}
+	if access != "" && refresh == "" {
+		// No expiry information: use it as-is.
+		return access, nil
+	}
+	if refresh == "" || strings.TrimSpace(opts.ClientID) == "" || strings.TrimSpace(opts.ClientSecret) == "" {
+		return "", errors.New("aicode access token expired and refresh credentials are not configured")
+	}
+	token, expiresIn, rerr := refreshAICodeToken(opts, refresh)
+	if rerr != nil {
+		return "", rerr
+	}
+	ttl := time.Duration(expiresIn) * time.Second
+	if ttl <= 0 {
+		ttl = 50 * time.Minute
+	}
+	aicodeTokenMu.Lock()
+	aicodeTokenCache[key] = cachedAICodeToken{token: token, expiresAt: time.Now().Add(ttl - time.Minute)}
+	aicodeTokenMu.Unlock()
+	return token, nil
+}
+
+// refreshAICodeToken exchanges a refresh token for a new access token.
+func refreshAICodeToken(opts AICodeTokenOptions, refreshToken string) (string, int, error) {
+	tokenURL := strings.TrimSpace(opts.OAuthURL)
+	if tokenURL == "" {
+		tokenURL = "https://oauth2.googleapis.com/token"
+	}
+	form := url.Values{
+		"client_id":     {opts.ClientID},
+		"client_secret": {opts.ClientSecret},
+		"refresh_token": {refreshToken},
+		"grant_type":    {"refresh_token"},
+	}
+	req, err := http.NewRequest(http.MethodPost, tokenURL, strings.NewReader(form.Encode()))
+	if err != nil {
+		return "", 0, err
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	client := opts.HTTPClient
+	if client == nil {
+		transport := &http.Transport{}
+		if proxy := strings.TrimSpace(opts.OAuthProxy); proxy != "" {
+			pu, perr := url.Parse(proxy)
+			if perr != nil {
+				return "", 0, fmt.Errorf("invalid oauth_proxy: %w", perr)
+			}
+			transport.Proxy = http.ProxyURL(pu)
+		}
+		client = &http.Client{Timeout: 15 * time.Second, Transport: transport}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, fmt.Errorf("refresh aicode token: %w", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Errorf("refresh aicode token: HTTP%d %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var payload struct {
+		AccessToken string `json:"access_token"`
+		ExpiresIn   int    `json:"expires_in"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil || strings.TrimSpace(payload.AccessToken) == "" {
+		return "", 0, errors.New("refresh aicode token: response has no access_token")
+	}
+	return payload.AccessToken, payload.ExpiresIn, nil
+}
+
+// checkAICodeLocation requests the authenticated Antigravity config endpoint and reports
+// whether Google considers the exit IP's location ineligible (e.g. "Detected location: CN").
+func checkAICodeLocation(client *http.Client, targetURL, token string) (bool, string, error) {
+	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
+	if err != nil {
+		return false, "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", desktopUA)
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, "", err
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		return false, "", nil
+	case resp.StatusCode == http.StatusUnauthorized:
+		return false, "", errors.New("aicode auth failed: HTTP401 (token rejected)")
+	case resp.StatusCode == http.StatusForbidden:
+		blocked, loc := parseAICodeLocation(body)
+		if !blocked {
+			return false, "", fmt.Errorf("aicode HTTP403 without location marker")
+		}
+		return true, loc, nil
+	default:
+		return false, "", fmt.Errorf("aicode probe HTTP%d", resp.StatusCode)
+	}
+}
+
+// parseAICodeLocation extracts the ineligible location from a fetchConfig 403 body.
+func parseAICodeLocation(body []byte) (bool, string) {
+	var payload struct {
+		Error struct {
+			Message string `json:"message"`
+			Details []struct {
+				Reason   string            `json:"reason"`
+				Metadata map[string]string `json:"metadata"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil {
+		for _, d := range payload.Error.Details {
+			if strings.EqualFold(d.Reason, "LOCATION_NOT_ELIGIBLE") || strings.EqualFold(d.Reason, "LOCATION_NOT_SUPPORTED") {
+				if loc := strings.TrimSpace(d.Metadata["detected_location"]); loc != "" {
+					return true, strings.ToUpper(loc)
+				}
+				return true, ""
+			}
+		}
+	}
+	lower := strings.ToLower(string(body))
+	if strings.Contains(lower, "location_not_eligible") || strings.Contains(lower, "not eligible for this service") || strings.Contains(lower, "detected location") {
+		return true, ""
+	}
+	return false, ""
 }
 
 // Sidecar defines the minimal interface used by guard to control a proxy sidecar.
@@ -894,6 +1120,36 @@ func ProbeViaProxyWithConfig(proxyURL string, opts ProbeOptions) state.ProbeOutc
 			}
 		}
 		serviceStatus[epName] = "OK"
+	}
+
+	// 3.5 Optional authenticated Antigravity (AI Code) location probe. Anonymous Google
+	// endpoints stop at 401, so this is the only way to detect "anonymous OK, authenticated blocked".
+	if opts.CheckAICode && opts.AICodeToken != "" {
+		aicodeURL := strings.TrimSpace(opts.AICodeURL)
+		if aicodeURL == "" {
+			aicodeURL = aicodeConfigURL
+		}
+		blocked, loc, aerr := checkAICodeLocation(client, aicodeURL, opts.AICodeToken)
+		if aerr != nil {
+			serviceStatus["aicode"] = "UNKNOWN"
+		} else if blocked {
+			serviceStatus["aicode"] = "BLOCKED"
+			reason := "aicode_location_unsupported"
+			if loc != "" {
+				reason = "aicode_location:" + loc
+			}
+			return state.ProbeOutcome{
+				Result:          "BLOCKED_GEO",
+				ExitIP:          exitIP,
+				CFLoc:           cfLoc,
+				Reason:          reason,
+				LatencyMS:       latencyMS,
+				TargetLatencyMS: targetLatencyMS,
+				ServiceStatus:   serviceStatus,
+			}
+		} else {
+			serviceStatus["aicode"] = "OK"
+		}
 	}
 
 	// 4. Optional OpenAI / Claude passive status checks

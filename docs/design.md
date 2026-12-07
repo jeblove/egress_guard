@@ -40,6 +40,7 @@
 2. **`generativelanguage.googleapis.com` / `gemini.google.com` / `www.google.com`**：检测地区封锁、`429`/`503` 及 `/sorry/` 限流，记录 `target_latency_ms`。
 3. **可配置 `endpoint_checks`**（如 `google_jetski`、`google_signaling`、`google_jetski_signaling`）：轻量检查 `429`/`503` 限流响应及 `body_block_markers` 地区封锁文本。
 4. **可选 `services.openai` / `services.claude` 与 `ip_intel`**：被动检查对应服务接口 HTTP 状态与地区提示（Claude 同时检查 `api.anthropic.com` 与 `claude.ai`），分别写入 `service_status` JSON，供策略组 Profile 按服务过滤；支持可选 `ip_intel` 进行真实 ASN/ISP 住宅属性校验。
+5. **可选认证 AI Code 探测（`probe.aicode`）**：匿名 Google 接口（`generativelanguage`、`claude`、`endpoint_checks`）都会先返回 `401`，无法暴露“认证后按 IP 判地区”的风控。开启后读取 `agy` 的 OAuth token，对每个节点请求 `aicode.googleapis.com/v1alpha:fetchConfig`，返回 `LOCATION_NOT_ELIGIBLE`（如 `Detected location: CN`）即判 `BLOCKED_GEO` 并写入 `service_status.aicode`；token 过期或 `401` 时降级为 `UNKNOWN`，不误判。
 
 状态分层：
 - `BLOCKED_GEO`：连续命中 `confirm_blocked_count`（默认 `2`）后排除，并连坐传播至同一 `exit_ip` 的活跃节点（受 `circuit_breaker` 保护）。

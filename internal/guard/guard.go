@@ -147,6 +147,24 @@ func probeSettings(cfg *config.Config) (probeOpts prober.ProbeOptions, recordOpt
 	blockedRegions := cfg.EffectiveBlockedRegions()
 
 	probeOpts = prober.ProbeOptionsFromConfig(cfg, probeTimeout, blockedRegions)
+	if cfg.Probe.AICode.Enabled {
+		tokenFile := strings.TrimSpace(cfg.Probe.AICode.TokenFile)
+		if tokenFile == "" {
+			log.Printf("[WARN] probe.aicode.enabled=true but aicode.token_file is empty; authenticated location probe disabled")
+		} else if tok, err := prober.LoadAICodeTokenWithRefresh(prober.AICodeTokenOptions{
+			TokenFile:    tokenFile,
+			ClientID:     strings.TrimSpace(cfg.Probe.AICode.ClientID),
+			ClientSecret: strings.TrimSpace(cfg.Probe.AICode.ClientSecret),
+			OAuthURL:     strings.TrimSpace(cfg.Probe.AICode.OAuthURL),
+			OAuthProxy:   strings.TrimSpace(cfg.Probe.AICode.OAuthProxy),
+		}); err != nil {
+			log.Printf("[WARN] aicode probe token unavailable: %v", err)
+		} else {
+			probeOpts.CheckAICode = true
+			probeOpts.AICodeToken = tok
+			probeOpts.AICodeURL = strings.TrimSpace(cfg.Probe.AICode.URL)
+		}
+	}
 	recordOpts = state.RecordProbeOptions{
 		ConfirmBlockedCount:  confirmCount,
 		RecoveryOKCount:      recoveryOKCount,
@@ -556,7 +574,16 @@ func probeCandidatesConcurrent(
 						slotLocks[slot].Lock()
 					}
 					if err := sidecar.SelectProxy(slot, name); err == nil {
-						outcome = probeFn(proxyURL, probeOpts)
+						reOutcome := probeFn(proxyURL, probeOpts)
+						// A transient network error must not erase a deterministic verdict such as
+						// aicode_location:CN (the IP's Google-side location does not change between
+						// two back-to-back probes). Keep the first BLOCKED_GEO verdict so the
+						// confirmation count can still complete.
+						if reOutcome.Result == "TEMP_ERROR" && outcome.Result == "BLOCKED_GEO" {
+							log.Printf("[INFO] [%d/%d] %s re-probe transient (%s), keeping first verdict %s", job.idx, len(toProbe), name, reOutcome.Reason, outcome.Result)
+						} else {
+							outcome = reOutcome
+						}
 					}
 					if slot < len(slotLocks) {
 						slotLocks[slot].Unlock()
