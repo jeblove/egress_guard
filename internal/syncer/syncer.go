@@ -31,11 +31,14 @@ import (
 var embeddedOperatorTemplate string
 
 const (
-	operatorPlaceholder = "/* __BLOCKED_KEYS__ */"
-	rankedPlaceholder   = "/* __RANKED_KEYS__ */"
-	poolPlaceholder     = "/* __POOL_KEYS__ */"
-	poolTagPlaceholder  = "/* __POOL_TAG__ */"
+	operatorPlaceholder  = "/* __BLOCKED_KEYS__ */"
+	rankedPlaceholder    = "/* __RANKED_KEYS__ */"
+	poolPlaceholder      = "/* __POOL_KEYS__ */"
+	poolTagPlaceholder   = "/* __POOL_TAG__ */"
+	writerConflictWindow = time.Hour
 )
+
+var writerMetaRe = regexp.MustCompile(`(?m)^//\s*egress-guard\s+writer=(\S+)\s+updated_at=(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\s*$`)
 
 // OperatorRenderOptions controls exclusion, ranking, and discovery pool tagging during sync.
 type OperatorRenderOptions struct {
@@ -43,6 +46,47 @@ type OperatorRenderOptions struct {
 	RankedKeys  []string
 	PoolKeys    map[string]struct{}
 	PoolTag     string
+	WriterID    string
+	UpdatedAt   string
+}
+
+// ParseOperatorWriter extracts the writer identifier and UTC+8 timestamp comment from a rendered operator script.
+func ParseOperatorWriter(content string) (string, time.Time, bool) {
+	m := writerMetaRe.FindStringSubmatch(content)
+	if len(m) != 3 {
+		return "", time.Time{}, false
+	}
+	ts, err := time.ParseInLocation(common.TimeLayout, m[2], common.UTC8)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return m[1], ts, true
+}
+
+// CheckWriterConflict reports whether another writer updated the operator within window.
+func CheckWriterConflict(existingContent, currentWriter string, now time.Time, window time.Duration) (string, bool) {
+	prevWriter, prevTime, ok := ParseOperatorWriter(existingContent)
+	if !ok || prevWriter == "" || currentWriter == "" || prevWriter == currentWriter {
+		return "", false
+	}
+	age := now.Sub(prevTime)
+	if age < 0 || age > window {
+		return "", false
+	}
+	msg := fmt.Sprintf(
+		"Sub-Store writer conflict: previous write by %q at %s (%s ago), current writer=%q",
+		prevWriter, prevTime.Format(common.TimeLayout), age.Round(time.Second), currentWriter,
+	)
+	return msg, true
+}
+
+func defaultWriterID() string {
+	host, err := os.Hostname()
+	host = strings.Join(strings.Fields(strings.TrimSpace(host)), "-")
+	if err != nil || host == "" {
+		return "unknown"
+	}
+	return host
 }
 
 type clashMetaDoc struct {
@@ -203,6 +247,13 @@ func RenderOperatorScriptFromTemplateWithOptions(template string, opts OperatorR
 	out = strings.Replace(out, rankedPlaceholder, string(rankedJSON), 1)
 	out = strings.Replace(out, poolPlaceholder, string(poolJSON), 1)
 	out = strings.Replace(out, poolTagPlaceholder, string(poolTagJSON), 1)
+	if writerID := strings.Join(strings.Fields(strings.TrimSpace(opts.WriterID)), "-"); writerID != "" {
+		updatedAt := strings.TrimSpace(opts.UpdatedAt)
+		if updatedAt == "" {
+			updatedAt = common.NowUTC8Str()
+		}
+		out = fmt.Sprintf("// egress-guard writer=%s updated_at=%s\n%s", writerID, updatedAt, out)
+	}
 	return out, nil
 }
 
@@ -235,6 +286,12 @@ func UpdateSubStoreCollection(cfg *config.Config, blockedKeys map[string]struct{
 
 // UpdateSubStoreCollectionWithOptions updates the Sub-Store Script Operator with ranking/pool options and validates YAML.
 func UpdateSubStoreCollectionWithOptions(cfg *config.Config, opts OperatorRenderOptions) (string, error) {
+	if strings.TrimSpace(opts.WriterID) == "" {
+		opts.WriterID = defaultWriterID()
+	}
+	if strings.TrimSpace(opts.UpdatedAt) == "" {
+		opts.UpdatedAt = common.NowUTC8Str()
+	}
 	scriptContent, err := RenderOperatorScriptWithOptions(opts)
 	if err != nil {
 		return "", err
@@ -303,6 +360,15 @@ func UpdateSubStoreCollectionWithOptions(cfg *config.Config, opts OperatorRender
 		id, _ := m["id"].(string)
 		cname, _ := m["customName"].(string)
 		if id == operatorID || cname == operatorName {
+			if args, ok := m["args"].(map[string]any); ok {
+				if prevContent, ok := args["content"].(string); ok {
+					if conflictMsg, conflict := CheckWriterConflict(prevContent, opts.WriterID, time.Now().In(common.UTC8), writerConflictWindow); conflict {
+						msg := fmt.Sprintf("collection=%s: %s", collection, conflictMsg)
+						log.Printf("[WARNING] %s", msg)
+						common.SendGotify(cfg, "egress-guard Sub-Store 写入冲突告警", msg, 7)
+					}
+				}
+			}
 			process[idx] = opEntry
 			replaced = true
 			break

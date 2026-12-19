@@ -803,3 +803,100 @@ func TestHandlePoolRefreshResultAlertCooldownAndReset(t *testing.T) {
 		t.Fatalf("expected 3rd alert on new outage reaching threshold, got %d", alerts)
 	}
 }
+
+func TestToProbeDeduplicatesByNodeKey(t *testing.T) {
+	proxies := []common.Proxy{
+		{"name": "[AI专用] SG-1", "server": "sg1.test", "port": 443},
+		{"name": "[AI专用] SG-1", "server": "sg1.test", "port": 443},
+		{"name": "[AI专用] KR-1", "server": "kr1.test", "port": 443},
+	}
+
+	cfg := &config.Config{
+		BaseDir:  t.TempDir(),
+		SyncMode: "substore_only",
+		Database: config.DatabaseConfig{Path: "state.db"},
+		Mihomo:   config.MihomoConfig{Binary: "mihomo", WorkDir: "mihomo_wd"},
+		Probe: config.ProbeConfig{
+			IncludePattern:        "(?i)(AI专用|AI风控排除)",
+			ConfirmBlockedCount:   2,
+			RecoveryOKCount:       2,
+			RecoveryIntervalHours: 6,
+			TimeoutSeconds:        5,
+			Concurrency:           2,
+		},
+		CircuitBreaker: config.CircuitBreakerConfig{MinHealthyNodes: 1},
+	}
+
+	var calls atomic.Int32
+	deps := &Deps{
+		FetchYAML: func(*config.Config) ([]common.Proxy, string, error) {
+			return proxies, "", nil
+		},
+		NewSidecar: func(_ string, _ string, _ []common.Proxy, _, _, concurrency int, _ time.Duration) prober.Sidecar {
+			return fakeSidecar{slots: concurrency}
+		},
+		Probe: func(string, time.Duration, map[string]struct{}) state.ProbeOutcome {
+			calls.Add(1)
+			return state.ProbeOutcome{Result: "OK", ExitIP: "8.8.8.8", CFLoc: "US"}
+		},
+		Sync: func(*config.Config, map[string]struct{}, []common.Proxy) error {
+			return nil
+		},
+	}
+
+	rc, err := RunGuard(cfg, RunOptions{}, deps)
+	if err != nil || rc != 0 {
+		t.Fatalf("RunGuard rc=%d err=%v", rc, err)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("expected 2 unique probes (deduped by node_key), got %d", got)
+	}
+
+	store, err := state.NewStore(filepath.Join(cfg.BaseDir, "state.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer store.Close()
+	row, err := store.GetNode("sg1.test:443")
+	if err != nil || row == nil {
+		t.Fatalf("get node sg1.test:443: row=%v err=%v", row, err)
+	}
+	if row.ConsecutiveOK != 1 {
+		t.Fatalf("duplicate node in single round must only record once, got consecutive_ok=%d", row.ConsecutiveOK)
+	}
+}
+
+func TestDetectTransparentProxy(t *testing.T) {
+	proxies := []common.Proxy{
+		{"name": "p1", "server": "s1.test", "port": 443},
+		{"name": "p2", "server": "s2.test", "port": 6009},
+		{"name": "p3", "server": "s3.test", "port": 8443},
+	}
+
+	// Fast (<10ms) handshakes to multiple proxy endpoints -> flag possible double-proxy.
+	msg, ok := detectTransparentProxy(proxies, func(string, time.Duration) (time.Duration, error) {
+		return 2 * time.Millisecond, nil
+	})
+	if !ok || !strings.Contains(msg, "double-proxy") {
+		t.Fatalf("expected double-proxy warning, got ok=%v msg=%q", ok, msg)
+	}
+
+	// Normal WAN RTT -> no warning.
+	if msg, ok := detectTransparentProxy(proxies, func(string, time.Duration) (time.Duration, error) {
+		return 65 * time.Millisecond, nil
+	}); ok {
+		t.Fatalf("unexpected warning for normal RTT: %s", msg)
+	}
+
+	// Single fast endpoint (<2) -> no warning.
+	var n int
+	if msg, ok := detectTransparentProxy(proxies, func(string, time.Duration) (time.Duration, error) {
+		n++
+		if n == 1 {
+			return 2 * time.Millisecond, nil
+		}
+		return 80 * time.Millisecond, nil
+	}); ok {
+		t.Fatalf("unexpected warning for single fast endpoint: %s", msg)
+	}
+}

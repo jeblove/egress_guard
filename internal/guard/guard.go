@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"regexp"
 	"strings"
 	"sync"
@@ -716,8 +717,14 @@ func runPoolCycleWithSidecar(
 	stats.currentExcluded = currentExcluded
 
 	var toProbe []common.Proxy
+	seenProbeKeys := make(map[string]struct{}, len(candidates))
+	dupSkipped := 0
 	for _, p := range candidates {
 		key := common.NodeKeyFromProxy(p)
+		if _, dup := seenProbeKeys[key]; dup {
+			dupSkipped++
+			continue
+		}
 		if discoveryEnabled && !stats.ranFullDiscovery {
 			if _, inPool := existingPool[key]; !inPool {
 				continue
@@ -732,6 +739,7 @@ func runPoolCycleWithSidecar(
 				continue
 			}
 		}
+		seenProbeKeys[key] = struct{}{}
 		toProbe = append(toProbe, p)
 	}
 
@@ -743,6 +751,9 @@ func runPoolCycleWithSidecar(
 		"[INFO] Candidates: %d total, %d excluded, %d scheduled for probing (concurrency=%d, discovery=%v full=%v)",
 		len(candidates), len(currentExcluded), len(toProbe), concurrency, discoveryEnabled, stats.ranFullDiscovery,
 	)
+	if dupSkipped > 0 {
+		log.Printf("[INFO] Skipped %d duplicate candidate(s) sharing an existing node_key", dupSkipped)
+	}
 
 	var sidecar prober.Sidecar
 	var slotLocks []sync.Mutex
@@ -766,6 +777,7 @@ func runPoolCycleWithSidecar(
 	}
 	stats.restoredNodes = restoredNodes
 	stats.rateLimitedExitIPs = rateLimitedExitIPs
+	warnIfDoubleProxied(store, toProbe)
 
 	// Propagate confirmed BLOCKED_GEO exit_ips to other active nodes sharing the same exit IP.
 	// Note: RATE_LIMITED and HIGH_LATENCY/TEMP_ERROR do NOT trigger shared-IP blocking.
@@ -984,6 +996,80 @@ func runPoolCycleWithSidecar(
 	}
 
 	return stats, sidecar, slotLocks, nil
+}
+
+func defaultTCPHandshake(addr string, timeout time.Duration) (time.Duration, error) {
+	start := time.Now()
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	elapsed := time.Since(start)
+	if err != nil {
+		return elapsed, err
+	}
+	_ = conn.Close()
+	return elapsed, nil
+}
+
+// detectTransparentProxy samples up to 3 distinct proxy server endpoints and flags suspiciously
+// fast (<10ms) TCP handshakes, which usually indicate a local transparent proxy or exit-node loop.
+func detectTransparentProxy(proxies []common.Proxy, dialFn func(addr string, timeout time.Duration) (time.Duration, error)) (string, bool) {
+	if dialFn == nil {
+		return "", false
+	}
+	seen := make(map[string]struct{}, 3)
+	fastCount := 0
+	sampled := 0
+	var minRTT time.Duration
+	for _, p := range proxies {
+		if sampled >= 3 {
+			break
+		}
+		server := strings.TrimSpace(fmt.Sprint(p["server"]))
+		port := strings.TrimSpace(fmt.Sprint(p["port"]))
+		if server == "" || server == "<nil>" || port == "" || port == "<nil>" || port == "0" {
+			continue
+		}
+		addr := net.JoinHostPort(server, port)
+		if _, dup := seen[addr]; dup {
+			continue
+		}
+		seen[addr] = struct{}{}
+		sampled++
+		rtt, err := dialFn(addr, 2*time.Second)
+		if err != nil {
+			continue
+		}
+		if rtt < 10*time.Millisecond {
+			fastCount++
+			if minRTT == 0 || rtt < minRTT {
+				minRTT = rtt
+			}
+		}
+	}
+	if fastCount >= 2 {
+		return fmt.Sprintf("possible double-proxy/transparent proxy detected: %d/%d proxy TCP handshakes completed in <10ms (min=%s); ensure egress-guard bypasses OpenClash/exit-node", fastCount, sampled, minRTT.Round(time.Millisecond)), true
+	}
+	return "", false
+}
+
+func warnIfDoubleProxied(store *state.Store, toProbe []common.Proxy) {
+	if len(toProbe) < 4 {
+		return
+	}
+	tempErr := 0
+	for _, p := range toProbe {
+		row, err := store.GetNode(common.NodeKeyFromProxy(p))
+		if err == nil && row != nil && row.Status == "TEMP_ERROR" {
+			tempErr++
+		}
+	}
+	if tempErr*10 < len(toProbe)*8 {
+		return
+	}
+	if hint, suspicious := detectTransparentProxy(toProbe, defaultTCPHandshake); suspicious {
+		log.Printf("[WARNING] %d/%d probed nodes returned TEMP_ERROR; %s", tempErr, len(toProbe), hint)
+		return
+	}
+	log.Printf("[WARNING] %d/%d probed nodes returned TEMP_ERROR; check host default gateway, transparent proxy, or Tailscale exit-node routing", tempErr, len(toProbe))
 }
 
 func makeSingleReprobeFn(

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -200,5 +201,52 @@ func TestExportProxyProviderRankedAndSignature(t *testing.T) {
 	}
 	if sig1 == sig3 {
 		t.Fatal("expected change inside topN=2 to alter signature")
+	}
+}
+
+func TestWriterMarkerAndConflictDetection(t *testing.T) {
+	now := time.Date(2026, 12, 19, 15, 30, 0, 0, common.UTC8)
+	recent := now.Add(-15 * time.Minute).Format(common.TimeLayout)
+	stale := now.Add(-2 * time.Hour).Format(common.TimeLayout)
+
+	rendered, err := RenderOperatorScriptWithOptions(OperatorRenderOptions{
+		BlockedKeys: map[string]struct{}{"a.test:443": {}},
+		WriterID:    "home-prod",
+		UpdatedAt:   recent,
+	})
+	if err != nil {
+		t.Fatalf("RenderOperatorScriptWithOptions: %v", err)
+	}
+	if !strings.HasPrefix(rendered, "// egress-guard writer=home-prod updated_at="+recent+"\n") {
+		t.Fatalf("missing writer header comment:\n%.120s", rendered)
+	}
+
+	writer, ts, ok := ParseOperatorWriter(rendered)
+	if !ok || writer != "home-prod" || ts.Format(common.TimeLayout) != recent {
+		t.Fatalf("ParseOperatorWriter got writer=%q ts=%v ok=%v", writer, ts, ok)
+	}
+
+	// Same writer -> no conflict.
+	if msg, conflict := CheckWriterConflict(rendered, "home-prod", now, time.Hour); conflict {
+		t.Fatalf("unexpected conflict for same writer: %s", msg)
+	}
+	// Different writer within window -> conflict.
+	if msg, conflict := CheckWriterConflict(rendered, "debian-dev", now, time.Hour); !conflict || !strings.Contains(msg, "home-prod") {
+		t.Fatalf("expected conflict for different writer within window, got conflict=%v msg=%q", conflict, msg)
+	}
+	// Different writer outside window -> no conflict.
+	oldScript, err := RenderOperatorScriptWithOptions(OperatorRenderOptions{
+		WriterID:  "home-prod",
+		UpdatedAt: stale,
+	})
+	if err != nil {
+		t.Fatalf("RenderOperatorScriptWithOptions stale: %v", err)
+	}
+	if msg, conflict := CheckWriterConflict(oldScript, "debian-dev", now, time.Hour); conflict {
+		t.Fatalf("unexpected conflict for stale write: %s", msg)
+	}
+	// Legacy script without header -> no conflict.
+	if msg, conflict := CheckWriterConflict("function operator(proxies) { return proxies; }", "home-prod", now, time.Hour); conflict {
+		t.Fatalf("unexpected conflict for legacy script: %s", msg)
 	}
 }
