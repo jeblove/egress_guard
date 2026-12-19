@@ -6,6 +6,8 @@ data/
 bin/
 dist/
 tmp/
+.gocache/
+.gopath/
 __pycache__/
 *.py[cod]
 *.db

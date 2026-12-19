@@ -556,10 +556,28 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 		return params.Store.SaveGroupState(next)
 	}
 
+	// Node display names drift between [AI专用] and [AI风控排除] when Sub-Store renames excluded
+	// proxies. Compare the tracked node, not the raw string, so our own switch is not mistaken for
+	// a manual one.
+	sameTrackedNode := func() bool {
+		if gs == nil || gs.ActiveNode == "" {
+			return false
+		}
+		if gs.ActiveNode == effectiveNow {
+			return true
+		}
+		if hasCurrentRow {
+			if prev, ok := lookup.findByName(gs.ActiveNode, poolTag); ok {
+				return prev.NodeKey == currentRow.NodeKey
+			}
+		}
+		return false
+	}
+
 	// Respect manual router switches for a configurable grace window so automation never fights the user.
 	if !isDirectViolation && !isRejectNow && gs != nil {
 		if lockMin := params.Group.EffectiveManualOverrideLockMinutes(); lockMin > 0 {
-			if gs.ActiveNode != "" && gs.ActiveNode != effectiveNow {
+			if gs.ActiveNode != "" && !sameTrackedNode() {
 				until := now.Add(time.Duration(lockMin) * time.Minute)
 				nextGS := *gs
 				nextGS.ActiveNode = effectiveNow
@@ -574,7 +592,7 @@ func EvaluateGroup(params EvaluateGroupParams) (SwitchResult, error) {
 				res.Reason = fmt.Sprintf("manual_override_locked:%dm(%s)", lockMin, reason)
 				return res, nil
 			}
-			if gs.ActiveNode == effectiveNow && gs.ManualOverrideUntil != "" {
+			if sameTrackedNode() && gs.ManualOverrideUntil != "" {
 				until, parseErr := time.ParseInLocation(common.TimeLayout, gs.ManualOverrideUntil, common.UTC8)
 				if parseErr == nil && now.Before(until) {
 					remMin := int(until.Sub(now).Minutes()) + 1

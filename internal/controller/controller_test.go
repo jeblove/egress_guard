@@ -673,6 +673,74 @@ func TestEvaluateGroupManualOverrideLock(t *testing.T) {
 	}
 }
 
+func TestEvaluateGroupManualOverrideIgnoresTagDrift(t *testing.T) {
+	store, err := state.NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("new store: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Date(2026, 12, 13, 10, 18, 0, 0, common.UTC8)
+	nowStr := now.Format(common.TimeLayout)
+
+	// Tracked name still carries the old tag; the router group already shows the renamed proxy.
+	if err := store.SaveGroupState(state.GroupState{
+		TargetName: "home",
+		GroupName:  "🤖 AI出口",
+		ActiveNode: "[AI专用]🇺🇸US15 / 0.01x / ⏬",
+		UpdatedAt:  nowStr,
+	}); err != nil {
+		t.Fatalf("save initial group state: %v", err)
+	}
+
+	rows := []state.NodeRow{
+		{
+			NodeKey:     "direct-us-download-01.inetsnode.de:443",
+			Name:        "[AI风控排除]🇺🇸US15 / 0.01x / ⏬",
+			InPool:      1,
+			Status:      "OK",
+			LatencyMS:   900,
+			LastProbeAt: nowStr,
+			ExitIP:      "204.197.163.239",
+			CFLoc:       "US",
+		},
+	}
+
+	fc := newFakeController()
+	fc.proxies["🤖 AI出口"] = &ProxyInfo{
+		Name: "🤖 AI出口",
+		Type: "Selector",
+		Now:  "[AI风控排除]🇺🇸US15 / 0.01x / ⏬",
+		All:  []string{"[AI风控排除]🇺🇸US15 / 0.01x / ⏬"},
+	}
+
+	res, err := EvaluateGroup(EvaluateGroupParams{
+		Target: config.ControllerTargetConfig{Name: "home"},
+		Group:  config.ControllerGroupConfig{Name: "🤖 AI出口"},
+		Cfg:    &config.Config{Ranking: config.RankingConfig{Profiles: config.DefaultProfiles()}},
+		Client: fc,
+		Store:  store,
+		Rows:   rows,
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("evaluate group: %v", err)
+	}
+	if strings.Contains(res.Reason, "manual_override_locked") {
+		t.Fatalf("tag drift must not fake a manual override, got action=%s reason=%s", res.Action, res.Reason)
+	}
+	if res.Action != "KEEP" {
+		t.Fatalf("expected KEEP for healthy tracked node, got action=%s reason=%s", res.Action, res.Reason)
+	}
+	gs, err := store.GetGroupState("home", "🤖 AI出口")
+	if err != nil || gs == nil {
+		t.Fatalf("get group state: %v", err)
+	}
+	if gs.ManualOverrideUntil != "" {
+		t.Fatalf("expected no manual override lock, got %q", gs.ManualOverrideUntil)
+	}
+}
+
 func TestEvaluateGroupClaudeProfileAudit(t *testing.T) {
 	now := time.Date(2026, 12, 2, 22, 0, 0, 0, common.UTC8)
 	nowStr := now.Format(common.TimeLayout)
