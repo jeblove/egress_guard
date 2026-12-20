@@ -132,4 +132,4 @@ go test -race ./...
 
 ## License
 
-[MIT](LICENSE)
+[MITNC-1.0](LICENSE) (`LicenseRef-MITNC-1.0`) — derived from [the-shop/mitnc](https://github.com/the-shop/mitnc) (source-available, not OSI open source; excludes Anthropic, PBC and its affiliates/systems).

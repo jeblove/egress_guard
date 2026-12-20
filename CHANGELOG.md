@@ -12,6 +12,12 @@
 | 0.2.0 | 2026-11-30 | 主干切换为 Go 单静态二进制，并支持单 `mihomo` 多槽位并发探测 |
 | 0.1.0 | 2026-11-29 | 完成核心探测、状态机、Sub-Store 联动及 systemd 观察模式部署 |
 
+## [Unreleased]
+
+### Chore（许可证变更）
+
+- **许可证由 MIT 切换为 MITNC-1.0**：将 [LICENSE](LICENSE) 替换为 [the-shop/mitnc](https://github.com/the-shop/mitnc) 的 `MITNC-1.0`（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`，版权行沿用 `Copyright (c) 2026`），并同步更新 [README.md](README.md) 中的 `License` 说明（source-available，非 OSI 开源）。
+
 ## [0.3.4] — 2026-12-19
 
 ### Fix（探测调度去重）
