@@ -2,10 +2,13 @@ GO ?= /usr/local/go/bin/go
 BINARY ?= bin/egress-guard
 LDFLAGS := -s -w
 
-.PHONY: test build build-all clean
+.PHONY: vet test build build-all clean
+
+vet:
+	$(GO) vet ./...
 
 test:
-	$(GO) test -v ./...
+	$(GO) test -race -v ./...
 
 build:
 	CGO_ENABLED=0 $(GO) build -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/egress-guard

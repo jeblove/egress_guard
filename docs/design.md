@@ -1,6 +1,6 @@
 # 出口节点智能守卫与防抖热切换方案（`egress-guard`）
 
-> 状态：**Go 单静态二进制 + 智能排序与 Mihomo 防抖热切换已就绪**（更新时间：2026-12-02 UTC+8）
+> 状态：**Go 单静态二进制 + 智能排序与 Mihomo 防抖热切换已就绪**（更新时间：2026-12-21 UTC+8）
 
 ## 1. 背景与目标
 
@@ -67,8 +67,8 @@
 - `cmd/egress-guard/`：CLI 入口（单次运行 / `--daemon` / `--dry-run` / `--force-discovery` / `--status`）
 - `internal/config/`：YAML 解析、`guard_mode` 预设与 Profile 权重合并
 - `internal/common/`：节点标识、UTC+8、Gotify、地区与住宅/原生标签解析
-- `internal/state/`：纯 Go SQLite 状态机、幂等列迁移、`group_states` 与 `meta`
-- `internal/prober/`：`mihomo` 多槽位并发 sidecar 与多维探测
+- `internal/state/`：纯 Go SQLite 状态机、幂等列迁移、`group_states` 与 `meta`；每轮节点池刷新成功后按 `database.probe_log_retention_days`（默认 14 天）清理 `probe_logs`，按 `nodes.last_seen_at` 与 `database.stale_node_days`（默认 30 天）清理已从订阅消失的节点
+- `internal/prober/`：`mihomo` 多槽位并发 sidecar 与多维探测；sidecar 暴露 `Alive()`，`--daemon` 模式下慢轨/快轨发现进程意外退出会自动重启
 - `internal/selector/`：加权评分引擎与全量 AI 节点池规划
 - `internal/syncer/`：Sub-Store Script Operator、签名防抖、`proxy-provider` 导出与 SSH 安全联动
 - `internal/controller/`：Mihomo REST 客户端、防抖热切换与 `fail_closed` 守卫

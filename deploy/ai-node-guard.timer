@@ -1,5 +1,6 @@
+# Triggers ai-node-guard.service periodically; adjust schedule as needed.
 [Unit]
-Description=Run AI Node Guard every 30 minutes
+Description=Run Egress Guard every 30 minutes
 
 [Timer]
 OnBootSec=2min

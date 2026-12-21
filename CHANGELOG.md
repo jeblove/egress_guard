@@ -4,6 +4,7 @@
 
 | 版本 | 日期 | 一句话 |
 | --- | --- | --- |
+| 0.3.5 | 2026-12-21 | 常驻模式 `mihomo` 崩溃自动恢复，`probe_logs` 与失踪节点定期清理，并完成转公开前清理 |
 | 0.3.4 | 2026-12-19 | 探测调度按 `node_key` 去重，并新增 Sub-Store 写入方标记与双写冲突告警 |
 | 0.3.3 | 2026-12-13 | 修复节点标签漂移被误判为人工切换、导致故障节点锁 30 分钟不切走的问题 |
 | 0.3.2 | 2026-12-07 | 新增 Antigravity 认证探测，覆盖“匿名全绿、认证后被 Google 判地区不支持”的盲区 |
@@ -12,7 +13,26 @@
 | 0.2.0 | 2026-11-30 | 主干切换为 Go 单静态二进制，并支持单 `mihomo` 多槽位并发探测 |
 | 0.1.0 | 2026-11-29 | 完成核心探测、状态机、Sub-Store 联动及 systemd 观察模式部署 |
 
-## [Unreleased]
+## [0.3.5] — 2026-12-21
+
+### Fix（常驻模式 `mihomo` sidecar 崩溃后永久失明）
+
+- **sidecar 存活检测与自动重启**：此前 `--daemon` 仅在候选节点列表变化时才重启旁路 `mihomo`；进程意外退出后所有 `SelectProxy` 持续失败，慢轨每轮报错、快轨主用守卫“盲守”，直到节点列表变化或手动重启服务。现 `MihomoSidecar` 通过 `cmd.Wait()` 维护原子存活标记并暴露 `Alive()`；`ensureAndPin` 发现同签名 sidecar 已退出时记录 `[WARNING]` 并重启，快轨 watchdog 也会在下一个 tick（默认 60s）内自行拉起，无需等待慢轨（默认 20 分钟）。未实现 `Alive()` 的 `Sidecar` 实现视为存活，接口保持兼容。
+- **测试**：新增 `TestMihomoSidecarAlive`、`TestSidecarHolderEnsureAndPinRestartsDeadSidecar`、`TestSidecarHolderTreatsNonLivenessFakeAsAlive`、`TestSidecarHolderRestartFailureThenRecovery`、`TestRunDaemonWatchdogRecoversDeadSidecar`。
+
+### Feat（SQLite 保留策略）
+
+- **`probe_logs` 定期清理**：该表此前只写不删，常驻模式下约百万行/年无限增长。新增 `database.probe_log_retention_days`（默认 `14`，`0` = 永久保留）。
+- **失踪节点清理**：`nodes` 表新增 `last_seen_at`（幂等列迁移，存量行回填为当前时间），每轮拉取订阅时刷新；超过 `database.stale_node_days`（默认 `30`，`0` = 不清理）未再出现的节点被删除。刻意不使用 `last_probe_at`：开启 `discovery` 时池外/已排除节点可能长期不被探测，按探测时间清理会丢失其排除状态。
+- 清理在每轮节点池刷新**成功完成后**执行（单次与 `--daemon` 模式均生效）；`--dry-run`、订阅拉取或同步失败时跳过，清理失败仅记录 `[WARNING]`。
+- **测试**：新增 `TestDatabaseRetentionDefaultsAndZero`、`TestPruneProbeLogs`、`TestPruneStaleNodes`、`TestRunGuardPrunesRetentionAndRespectsDryRunAndZero`。
+
+### Chore（转公开前清理）
+
+- **部署模板去私有化**：`deploy/*.service` 改用占位用户与路径 `/opt/egress-guard`，并增加 `NoNewPrivileges`、`PrivateTmp`、`ProtectSystem=strict`、`ProtectHome=read-only`、`ReadWritePaths` 加固；unit 文件名保持不变以兼容已有安装。
+- **`deploy/deploy.sh` 不再覆盖生产配置**：源码目录按脚本位置推导，`PROD_DIR` 支持环境变量覆盖；目标 `config.yaml` 已存在时保留不动。
+- **README 纠正**：Go 版本要求改为 1.26+（与 `go.mod` 一致）、clone 地址改为 `egress_guard`、Release 产物平台与命名与工作流保持一致。
+- **CI**：增加 `go vet`、`go test -race` 与 `govulncheck`；`Makefile` 增加 `vet` 目标，`test` 启用 `-race`。
 
 ### Chore（许可证变更）
 

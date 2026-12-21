@@ -16,8 +16,14 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Run go vet
+        run: go vet ./...
+
       - name: Run tests
-        run: go test -count=1 -v ./...
+        run: go test -race -count=1 -v ./...
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
       - name: Build static binary
         run: CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/egress-guard ./cmd/egress-guard

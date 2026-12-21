@@ -69,17 +69,17 @@ Egress Guard is a concurrent sidecar prober, weighted router, and failover contr
 
 ### 1. 获取二进制与 `mihomo` 内核
 
-**方式 A：从源码编译（需要 Go 1.24+）**
+**方式 A：从源码编译（需要 Go 1.26+）**
 
 ```bash
-git clone https://github.com/jeblove/ai-node-guard.git
-cd ai-node-guard
+git clone https://github.com/jeblove/egress_guard.git
+cd egress_guard
 make build          # 生成 bin/egress-guard（或 make build-all 交叉编译 amd64/arm64）
 ```
 
 **方式 B：直接下载 Release 预编译产物**
 
-从 GitHub Releases 下载对应架构（`linux-amd64` 或 `linux-arm64`）的二进制重命名为 `bin/egress-guard` 并 `chmod +x bin/egress-guard`。
+从 GitHub Releases 下载对应平台的归档包（`linux` 的 `amd64`/`arm64`/`arm`、`darwin` 的 `amd64`/`arm64` 为 `.tar.gz`，`windows` 的 `amd64` 为 `.zip`，命名格式 `egress-guard-<tag>-<os>-<arch>.tar.gz|zip`，附 `checksums.txt`），解压后将 `egress-guard` 放到 `bin/egress-guard` 并 `chmod +x bin/egress-guard`（Windows 为 `egress-guard.exe`）。
 
 **准备旁路探测内核 `mihomo`**：
 

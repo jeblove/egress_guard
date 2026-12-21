@@ -1,16 +1,23 @@
+# Adjust User, Group, and /opt/egress-guard to match your installation.
+# Update ReadWritePaths if database.path or probe.mihomo work_dir points elsewhere.
 [Unit]
-Description=AI Node Guard Daemon - Async standby pool collector & Mihomo hot-switch watchdog
+Description=Egress Guard Daemon - Async standby pool collector & Mihomo hot-switch watchdog
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=dev
-Group=dev
-WorkingDirectory=/opt/prod/ai-node-guard
-ExecStart=/opt/prod/ai-node-guard/bin/egress-guard --config /opt/prod/ai-node-guard/config.yaml --daemon
+User=egress-guard
+Group=egress-guard
+WorkingDirectory=/opt/egress-guard
+ExecStart=/opt/egress-guard/bin/egress-guard --config /opt/egress-guard/config.yaml --daemon
 Restart=on-failure
 RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/egress-guard/data
 StandardOutput=journal
 StandardError=journal
 

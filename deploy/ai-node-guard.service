@@ -1,14 +1,21 @@
+# Adjust User, Group, and /opt/egress-guard to match your installation.
+# Update ReadWritePaths if database.path or probe.mihomo work_dir points elsewhere.
 [Unit]
-Description=AI Node Guard - Google geo-block probe and Sub-Store sync
+Description=Egress Guard - Geo-block probe and Sub-Store sync
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=dev
-Group=dev
-WorkingDirectory=/opt/prod/ai-node-guard
-ExecStart=/opt/prod/ai-node-guard/bin/egress-guard --config /opt/prod/ai-node-guard/config.yaml
+User=egress-guard
+Group=egress-guard
+WorkingDirectory=/opt/egress-guard
+ExecStart=/opt/egress-guard/bin/egress-guard --config /opt/egress-guard/config.yaml
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/opt/egress-guard/data
 StandardOutput=journal
 StandardError=journal
 TimeoutStartSec=900
