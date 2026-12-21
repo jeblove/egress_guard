@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -441,6 +442,7 @@ type MihomoSidecar struct {
 	cmd           *exec.Cmd
 	output        *lockedBuffer
 	waitCh        chan error
+	alive         atomic.Bool
 	controllerURL string
 	httpClient    *http.Client
 }
@@ -557,8 +559,11 @@ func (m *MihomoSidecar) Start() error {
 	}
 	m.cmd = cmd
 	m.waitCh = make(chan error, 1)
+	m.alive.Store(true)
 	go func() {
-		m.waitCh <- cmd.Wait()
+		err := cmd.Wait()
+		m.alive.Store(false)
+		m.waitCh <- err
 	}()
 
 	deadline := time.Now().Add(m.startupTimeout)
@@ -585,8 +590,17 @@ func (m *MihomoSidecar) Start() error {
 	return fmt.Errorf("mihomo controller did not become ready within %v", m.startupTimeout)
 }
 
+// Alive reports whether the managed mihomo process is still running.
+func (m *MihomoSidecar) Alive() bool {
+	return m != nil && m.alive.Load()
+}
+
 // Stop terminates the mihomo sidecar process gracefully, falling back to SIGKILL.
 func (m *MihomoSidecar) Stop() error {
+	if m == nil {
+		return nil
+	}
+	m.alive.Store(false)
 	if m.cmd == nil || m.cmd.Process == nil {
 		return nil
 	}

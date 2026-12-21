@@ -40,20 +40,39 @@ func hashCandidates(proxies []common.Proxy) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+type livenessChecker interface {
+	Alive() bool
+}
+
+func isSidecarAlive(sc prober.Sidecar) bool {
+	if sc == nil {
+		return false
+	}
+	if lc, ok := sc.(livenessChecker); ok {
+		return lc.Alive()
+	}
+	return true
+}
+
 func (h *sidecarHolder) ensureAndPin(cfg *config.Config, d Deps, candidates []common.Proxy, concurrency int) (prober.Sidecar, []sync.Mutex, func(), error) {
 	newHash := hashCandidates(candidates)
 
 	h.rwMu.RLock()
-	if h.sidecar != nil && h.candidateHash == newHash {
+	if h.sidecar != nil && h.candidateHash == newHash && isSidecarAlive(h.sidecar) {
 		return h.sidecar, h.slotLocks, h.rwMu.RUnlock, nil
 	}
 	h.rwMu.RUnlock()
 
 	h.rwMu.Lock()
-	if h.sidecar == nil || h.candidateHash != newHash {
+	alive := isSidecarAlive(h.sidecar)
+	if h.sidecar == nil || h.candidateHash != newHash || !alive {
 		if h.sidecar != nil {
+			if h.candidateHash == newHash && !alive {
+				log.Printf("[WARNING] mihomo sidecar exited unexpectedly; restarting")
+			}
 			_ = h.sidecar.Stop()
 			h.sidecar = nil
+			h.slotLocks = nil
 		}
 		sc, err := startSidecarForProxies(cfg, d, candidates, concurrency)
 		if err != nil {
@@ -72,6 +91,10 @@ func (h *sidecarHolder) ensureAndPin(cfg *config.Config, d Deps, candidates []co
 	h.rwMu.Unlock()
 
 	h.rwMu.RLock()
+	if h.sidecar == nil {
+		h.rwMu.RUnlock()
+		return nil, nil, nil, fmt.Errorf("sidecar unavailable after concurrent update")
+	}
 	return h.sidecar, h.slotLocks, h.rwMu.RUnlock, nil
 }
 
@@ -290,11 +313,26 @@ func RunDaemon(ctx context.Context, cfg *config.Config, opts RunOptions, deps *D
 			return
 		}
 		holder.rwMu.RLock()
-		defer holder.rwMu.RUnlock()
-
-		if holder.sidecar == nil {
-			return
+		sc := holder.sidecar
+		slotLocks := holder.slotLocks
+		var release func()
+		if sc != nil && isSidecarAlive(sc) {
+			release = holder.rwMu.RUnlock
+		} else {
+			candidates := append([]common.Proxy(nil), holder.candidates...)
+			holder.rwMu.RUnlock()
+			if sc == nil && len(candidates) == 0 {
+				return
+			}
+			var err error
+			sc, slotLocks, release, err = holder.ensureAndPin(cfg, d, candidates, concurrency)
+			if err != nil {
+				log.Printf("[WARNING] Watchdog failed to restart mihomo sidecar: %v", err)
+				return
+			}
 		}
+		defer release()
+
 		rows, err := store.GetAllNodes()
 		if err != nil {
 			log.Printf("[ERROR] Watchdog failed to read nodes: %v", err)
@@ -304,7 +342,7 @@ func RunDaemon(ctx context.Context, cfg *config.Config, opts RunOptions, deps *D
 		for _, p := range holder.candidates {
 			proxiesByKey[common.NodeKeyFromProxy(p)] = p
 		}
-		reprobeFn := makeDaemonReprobeFn(cfg, store, d, holder.sidecar, holder.slotLocks, proxiesByKey)
+		reprobeFn := makeDaemonReprobeFn(cfg, store, d, sc, slotLocks, proxiesByKey)
 
 		for _, target := range cfg.Controller.Targets {
 			if strings.TrimSpace(target.APIURL) == "" {

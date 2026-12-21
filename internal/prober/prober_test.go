@@ -2,10 +2,12 @@ package prober
 
 import (
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -439,5 +441,76 @@ func TestProbeIPIntelAndCache(t *testing.T) {
 	out2 := ProbeViaProxyWithConfig(proxySrv.URL, opts)
 	if out2.Result != "OK" || out2.ObservedIPType != "residential" {
 		t.Fatalf("expected residential ObservedIPType, got %+v", out2)
+	}
+}
+
+func TestMihomoSidecarAlive(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell script test requires unix")
+	}
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	ctrlSrv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/version" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = fmt.Fprint(w, `{"version":"test"}`)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	ctrlSrv.Listener = ln
+	ctrlSrv.Start()
+	defer ctrlSrv.Close()
+
+	port := ln.Addr().(*net.TCPAddr).Port
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "fake-mihomo.sh")
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexec sleep 30\n"), 0o755); err != nil {
+		t.Fatalf("write fake binary: %v", err)
+	}
+
+	proxies := []common.Proxy{{"name": "Node-1", "server": "1.1.1.1", "port": 443}}
+
+	// 1. Unexpected process exit flips Alive() to false without stealing waitCh.
+	sc1 := NewMihomoSidecar(binPath, filepath.Join(dir, "wd1"), proxies, 18900, port, 1, 3*time.Second)
+	if sc1.Alive() {
+		t.Fatal("expected Alive()=false before Start")
+	}
+	if err := sc1.Start(); err != nil {
+		t.Fatalf("Start sc1: %v", err)
+	}
+	if !sc1.Alive() {
+		t.Fatal("expected Alive()=true after Start")
+	}
+	if err := sc1.cmd.Process.Kill(); err != nil {
+		t.Fatalf("kill sc1 process: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sc1.Alive() {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if sc1.Alive() {
+		t.Fatal("expected Alive()=false after unexpected process exit")
+	}
+	if err := sc1.Stop(); err != nil {
+		t.Fatalf("Stop after exit: %v", err)
+	}
+
+	// 2. Normal Stop sets Alive() to false.
+	sc2 := NewMihomoSidecar(binPath, filepath.Join(dir, "wd2"), proxies, 18910, port, 1, 3*time.Second)
+	if err := sc2.Start(); err != nil {
+		t.Fatalf("Start sc2: %v", err)
+	}
+	if !sc2.Alive() {
+		t.Fatal("expected Alive()=true after Start sc2")
+	}
+	if err := sc2.Stop(); err != nil {
+		t.Fatalf("Stop sc2: %v", err)
+	}
+	if sc2.Alive() {
+		t.Fatal("expected Alive()=false after Stop")
 	}
 }
