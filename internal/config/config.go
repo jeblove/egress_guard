@@ -70,7 +70,31 @@ type OutputConfig struct {
 
 // DatabaseConfig configures SQLite state storage.
 type DatabaseConfig struct {
-	Path string `yaml:"path"`
+	Path                  string `yaml:"path"`
+	ProbeLogRetentionDays *int   `yaml:"probe_log_retention_days"`
+	StaleNodeDays         *int   `yaml:"stale_node_days"`
+}
+
+// EffectiveProbeLogRetentionDays returns the number of days to retain probe_logs (default 14, 0 disables pruning).
+func (d DatabaseConfig) EffectiveProbeLogRetentionDays() int {
+	if d.ProbeLogRetentionDays == nil {
+		return 14
+	}
+	if *d.ProbeLogRetentionDays < 0 {
+		return 0
+	}
+	return *d.ProbeLogRetentionDays
+}
+
+// EffectiveStaleNodeDays returns after how many days unseen nodes are pruned (default 30, 0 disables pruning).
+func (d DatabaseConfig) EffectiveStaleNodeDays() int {
+	if d.StaleNodeDays == nil {
+		return 30
+	}
+	if *d.StaleNodeDays < 0 {
+		return 0
+	}
+	return *d.StaleNodeDays
 }
 
 // MihomoConfig configures the isolated mihomo sidecar process.

@@ -72,6 +72,7 @@ type NodeRow struct {
 	QualityScore           float64
 	InPool                 int
 	IPType                 string
+	LastSeenAt             string
 }
 
 // GroupState persists switching hysteresis and fail-closed state per router target and group.
@@ -162,7 +163,8 @@ CREATE TABLE IF NOT EXISTS nodes (
     service_status TEXT NOT NULL DEFAULT '',
     quality_score REAL NOT NULL DEFAULT 0,
     in_pool INTEGER NOT NULL DEFAULT 0,
-    ip_type TEXT NOT NULL DEFAULT ''
+    ip_type TEXT NOT NULL DEFAULT '',
+    last_seen_at TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS probe_logs (
@@ -223,6 +225,7 @@ CREATE INDEX IF NOT EXISTS idx_probe_logs_key ON probe_logs(node_key);
 		{"quality_score", "REAL NOT NULL DEFAULT 0"},
 		{"in_pool", "INTEGER NOT NULL DEFAULT 0"},
 		{"ip_type", "TEXT NOT NULL DEFAULT ''"},
+		{"last_seen_at", "TEXT NOT NULL DEFAULT ''"},
 	}
 	for _, col := range nodeCols {
 		if err := s.ensureColumn("nodes", col.name, col.def); err != nil {
@@ -238,7 +241,13 @@ CREATE INDEX IF NOT EXISTS idx_probe_logs_key ON probe_logs(node_key);
 	if err := s.ensureColumn("group_states", "idle_upgrade_streak", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return err
 	}
-	return s.ensureColumn("group_states", "manual_override_until", "TEXT NOT NULL DEFAULT ''")
+	if err := s.ensureColumn("group_states", "manual_override_until", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`UPDATE nodes SET last_seen_at = ? WHERE last_seen_at = ''`, common.NowUTC8Str()); err != nil {
+		return fmt.Errorf("backfill nodes.last_seen_at: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) ensureColumn(table, column, colDef string) error {
@@ -276,7 +285,7 @@ consecutive_blocked, consecutive_ok, last_probe_at, last_blocked_at,
 blocked_reason, excluded, latency_ms, consecutive_high_latency,
 consecutive_temp_error, consecutive_rate_limited, last_rate_limited_at,
 rate_limit_reason, target_latency_ms, exclude_reason, service_status,
-quality_score, in_pool, ip_type`
+quality_score, in_pool, ip_type, last_seen_at`
 
 func scanNodeRow(scanner interface{ Scan(...any) error }, n *NodeRow) error {
 	return scanner.Scan(
@@ -286,7 +295,7 @@ func scanNodeRow(scanner interface{ Scan(...any) error }, n *NodeRow) error {
 		&n.LatencyMS, &n.ConsecutiveHighLatency,
 		&n.ConsecutiveTempError, &n.ConsecutiveRateLimited, &n.LastRateLimitedAt,
 		&n.RateLimitReason, &n.TargetLatencyMS, &n.ExcludeReason, &n.ServiceStatus,
-		&n.QualityScore, &n.InPool, &n.IPType,
+		&n.QualityScore, &n.InPool, &n.IPType, &n.LastSeenAt,
 	)
 }
 
@@ -296,17 +305,19 @@ func (s *Store) upsertNodeMetadataLocked(proxy common.Proxy) (string, error) {
 	server := common.ProxyServer(proxy)
 	port := common.ProxyPort(proxy)
 	wsHost := common.ExtractWSHost(proxy)
+	now := common.NowUTC8Str()
 
 	const q = `
-INSERT INTO nodes (node_key, name, server, port, ws_host)
-VALUES (?, ?, ?, ?, ?)
+INSERT INTO nodes (node_key, name, server, port, ws_host, last_seen_at)
+VALUES (?, ?, ?, ?, ?, ?)
 ON CONFLICT(node_key) DO UPDATE SET
     name = excluded.name,
     server = excluded.server,
     port = excluded.port,
-    ws_host = excluded.ws_host
+    ws_host = excluded.ws_host,
+    last_seen_at = excluded.last_seen_at
 `
-	if _, err := s.db.Exec(q, key, name, server, port, wsHost); err != nil {
+	if _, err := s.db.Exec(q, key, name, server, port, wsHost, now); err != nil {
 		return "", fmt.Errorf("upsert node metadata %s: %w", key, err)
 	}
 	return key, nil
@@ -862,4 +873,31 @@ ON CONFLICT(key) DO UPDATE SET
 		return fmt.Errorf("set meta %s: %w", key, err)
 	}
 	return nil
+}
+
+// PruneProbeLogs deletes probe_logs rows with a non-empty timestamp strictly older than before.
+func (s *Store) PruneProbeLogs(before time.Time) (int64, error) {
+	return s.pruneBefore("probe_logs", "ts", before)
+}
+
+// PruneStaleNodes deletes nodes rows with a non-empty last_seen_at strictly older than before.
+func (s *Store) PruneStaleNodes(before time.Time) (int64, error) {
+	return s.pruneBefore("nodes", "last_seen_at", before)
+}
+
+func (s *Store) pruneBefore(table, tsCol string, before time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	cutoff := before.In(common.UTC8).Format(common.TimeLayout)
+	q := fmt.Sprintf("DELETE FROM %s WHERE %s != '' AND %s < ?", table, tsCol, tsCol)
+	res, err := s.db.Exec(q, cutoff)
+	if err != nil {
+		return 0, fmt.Errorf("prune %s before %s: %w", table, cutoff, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("prune %s rows affected: %w", table, err)
+	}
+	return n, nil
 }

@@ -246,3 +246,67 @@ controller:
 		t.Fatalf("expected explicit UpgradeCooldownSeconds 7200, got %d", got)
 	}
 }
+
+func TestDatabaseRetentionDefaultsAndZero(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Omitted fields -> defaults (14 and 30).
+	defPath := filepath.Join(tmp, "default.yaml")
+	if err := os.WriteFile(defPath, []byte("database:\n  path: data/state.db\n"), 0o644); err != nil {
+		t.Fatalf("write default.yaml: %v", err)
+	}
+	defCfg, err := Load(defPath)
+	if err != nil {
+		t.Fatalf("Load default.yaml: %v", err)
+	}
+	if got := defCfg.Database.EffectiveProbeLogRetentionDays(); got != 14 {
+		t.Fatalf("EffectiveProbeLogRetentionDays = %d, want 14", got)
+	}
+	if got := defCfg.Database.EffectiveStaleNodeDays(); got != 30 {
+		t.Fatalf("EffectiveStaleNodeDays = %d, want 30", got)
+	}
+
+	// 2. Explicit 0 disables pruning (must not fall back to defaults).
+	zeroPath := filepath.Join(tmp, "zero.yaml")
+	zeroYAML := `
+database:
+  path: data/state.db
+  probe_log_retention_days: 0
+  stale_node_days: 0
+`
+	if err := os.WriteFile(zeroPath, []byte(zeroYAML), 0o644); err != nil {
+		t.Fatalf("write zero.yaml: %v", err)
+	}
+	zeroCfg, err := Load(zeroPath)
+	if err != nil {
+		t.Fatalf("Load zero.yaml: %v", err)
+	}
+	if got := zeroCfg.Database.EffectiveProbeLogRetentionDays(); got != 0 {
+		t.Fatalf("explicit probe_log_retention_days=0 got %d, want 0", got)
+	}
+	if got := zeroCfg.Database.EffectiveStaleNodeDays(); got != 0 {
+		t.Fatalf("explicit stale_node_days=0 got %d, want 0", got)
+	}
+
+	// 3. Custom positive values and negative clamping.
+	customPath := filepath.Join(tmp, "custom.yaml")
+	customYAML := `
+database:
+  path: data/state.db
+  probe_log_retention_days: 7
+  stale_node_days: -5
+`
+	if err := os.WriteFile(customPath, []byte(customYAML), 0o644); err != nil {
+		t.Fatalf("write custom.yaml: %v", err)
+	}
+	customCfg, err := Load(customPath)
+	if err != nil {
+		t.Fatalf("Load custom.yaml: %v", err)
+	}
+	if got := customCfg.Database.EffectiveProbeLogRetentionDays(); got != 7 {
+		t.Fatalf("EffectiveProbeLogRetentionDays = %d, want 7", got)
+	}
+	if got := customCfg.Database.EffectiveStaleNodeDays(); got != 0 {
+		t.Fatalf("negative stale_node_days should clamp to 0, got %d", got)
+	}
+}

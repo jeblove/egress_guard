@@ -276,4 +276,129 @@ INSERT INTO nodes (node_key, name, server, port, status, exit_ip, cf_loc) VALUES
 	if err != nil || val != "2026-12-01 20:00:00" {
 		t.Fatalf("GetMeta: %q err=%v", val, err)
 	}
+	if n.LastSeenAt == "" {
+		t.Fatal("expected legacy migration to backfill nodes.last_seen_at")
+	}
+}
+
+func TestPruneProbeLogs(t *testing.T) {
+	store, err := NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	now := common.NowUTC8()
+	oldTS := now.Add(-15 * 24 * time.Hour).Format(common.TimeLayout)
+	recentTS := now.Add(-2 * 24 * time.Hour).Format(common.TimeLayout)
+	boundaryTS := now.Add(-14 * 24 * time.Hour).Format(common.TimeLayout)
+
+	inserts := []string{oldTS, oldTS, boundaryTS, recentTS, ""}
+	for i, ts := range inserts {
+		if _, err := store.db.Exec(
+			`INSERT INTO probe_logs (ts, node_key, node_name, result) VALUES (?, ?, ?, 'OK')`,
+			ts, "n.example:443", "N-"+string(rune('A'+i)),
+		); err != nil {
+			t.Fatalf("insert probe_log %d: %v", i, err)
+		}
+	}
+
+	cutoff := now.Add(-14 * 24 * time.Hour).In(time.UTC) // verify timezone conversion to UTC+8
+	deleted, err := store.PruneProbeLogs(cutoff)
+	if err != nil {
+		t.Fatalf("PruneProbeLogs: %v", err)
+	}
+	if deleted != 2 {
+		t.Fatalf("deleted = %d, want 2 (only rows strictly older than cutoff with non-empty ts)", deleted)
+	}
+
+	var remaining []string
+	rows, err := store.db.Query(`SELECT ts FROM probe_logs ORDER BY id`)
+	if err != nil {
+		t.Fatalf("select probe_logs: %v", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ts string
+		if err := rows.Scan(&ts); err != nil {
+			t.Fatalf("scan ts: %v", err)
+		}
+		remaining = append(remaining, ts)
+	}
+	if len(remaining) != 3 {
+		t.Fatalf("remaining len = %d, want 3 (%v)", len(remaining), remaining)
+	}
+	if remaining[0] != boundaryTS || remaining[1] != recentTS || remaining[2] != "" {
+		t.Fatalf("unexpected remaining timestamps: %v", remaining)
+	}
+}
+
+func TestPruneStaleNodes(t *testing.T) {
+	store, err := NewStore(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	defer store.Close()
+
+	now := common.NowUTC8()
+	oldTS := now.Add(-40 * 24 * time.Hour).Format(common.TimeLayout)
+	recentTS := now.Add(-5 * 24 * time.Hour).Format(common.TimeLayout)
+
+	seenProxy := common.Proxy{"name": "[AI专用] Seen", "server": "seen.example", "port": 443}
+	if _, err := store.UpsertNodeMetadata(seenProxy); err != nil {
+		t.Fatalf("UpsertNodeMetadata seen: %v", err)
+	}
+	// Simulate an excluded node still in the source list whose last_probe_at is old,
+	// while last_seen_at stays fresh via UpsertNodeMetadata.
+	if err := store.SetExcludedWithReason("seen.example:443", true, "BLOCKED_GEO"); err != nil {
+		t.Fatalf("SetExcludedWithReason: %v", err)
+	}
+	if _, err := store.db.Exec(`UPDATE nodes SET last_probe_at = ? WHERE node_key = ?`, oldTS, "seen.example:443"); err != nil {
+		t.Fatalf("set old last_probe_at: %v", err)
+	}
+	if _, err := store.UpsertNodeMetadata(seenProxy); err != nil {
+		t.Fatalf("re-upsert seen proxy: %v", err)
+	}
+
+	// Vanished excluded node (last_seen_at old) should be pruned.
+	if _, err := store.db.Exec(
+		`INSERT INTO nodes (node_key, name, server, port, excluded, last_probe_at, last_seen_at) VALUES (?, ?, ?, ?, 1, ?, ?)`,
+		"vanished.example:443", "[AI专用] Vanished", "vanished.example", 443, oldTS, oldTS,
+	); err != nil {
+		t.Fatalf("insert vanished node: %v", err)
+	}
+
+	// Recently vanished node should be kept.
+	if _, err := store.db.Exec(
+		`INSERT INTO nodes (node_key, name, server, port, last_seen_at) VALUES (?, ?, ?, ?, ?)`,
+		"recent.example:443", "[AI专用] Recent", "recent.example", 443, recentTS,
+	); err != nil {
+		t.Fatalf("insert recent node: %v", err)
+	}
+
+	// Node with empty last_seen_at must never be pruned.
+	if _, err := store.db.Exec(
+		`INSERT INTO nodes (node_key, name, server, port, last_seen_at) VALUES (?, ?, ?, ?, '')`,
+		"emptyts.example:443", "[AI专用] EmptyTS", "emptyts.example", 443,
+	); err != nil {
+		t.Fatalf("insert emptyts node: %v", err)
+	}
+
+	deleted, err := store.PruneStaleNodes(now.Add(-30 * 24 * time.Hour))
+	if err != nil {
+		t.Fatalf("PruneStaleNodes: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want 1", deleted)
+	}
+
+	for _, keptKey := range []string{"seen.example:443", "recent.example:443", "emptyts.example:443"} {
+		row, err := store.GetNode(keptKey)
+		if err != nil || row == nil {
+			t.Fatalf("expected %s to remain, got row=%v err=%v", keptKey, row, err)
+		}
+	}
+	if row, err := store.GetNode("vanished.example:443"); err != nil || row != nil {
+		t.Fatalf("expected vanished.example:443 to be pruned, got row=%v err=%v", row, err)
+	}
 }

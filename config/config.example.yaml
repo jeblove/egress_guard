@@ -239,3 +239,5 @@ openclash:
 
 database:
   path: data/state.db
+  probe_log_retention_days: 14 # days to retain probe_logs (0 = keep forever)
+  stale_node_days: 30          # days after which vanished nodes are pruned (0 = never prune)

@@ -995,7 +995,31 @@ func runPoolCycleWithSidecar(
 		d.SendGotify(cfg, title, strings.Join(lines, "\n"), priority)
 	}
 
+	pruneRetention(cfg, store)
 	return stats, sidecar, slotLocks, nil
+}
+
+func pruneRetention(cfg *config.Config, store *state.Store) {
+	if cfg == nil || store == nil {
+		return
+	}
+	now := common.NowUTC8()
+	if logDays := cfg.Database.EffectiveProbeLogRetentionDays(); logDays > 0 {
+		before := now.Add(-time.Duration(logDays) * 24 * time.Hour)
+		if n, err := store.PruneProbeLogs(before); err != nil {
+			log.Printf("[WARNING] Failed to prune probe_logs older than %d days: %v", logDays, err)
+		} else if n > 0 {
+			log.Printf("[INFO] Pruned %d probe_logs row(s) older than %d days", n, logDays)
+		}
+	}
+	if staleDays := cfg.Database.EffectiveStaleNodeDays(); staleDays > 0 {
+		before := now.Add(-time.Duration(staleDays) * 24 * time.Hour)
+		if n, err := store.PruneStaleNodes(before); err != nil {
+			log.Printf("[WARNING] Failed to prune stale nodes unseen for %d days: %v", staleDays, err)
+		} else if n > 0 {
+			log.Printf("[INFO] Pruned %d stale node(s) unseen for %d days", n, staleDays)
+		}
+	}
 }
 
 func defaultTCPHandshake(addr string, timeout time.Duration) (time.Duration, error) {
